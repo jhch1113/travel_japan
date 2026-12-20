@@ -26,11 +26,17 @@ MACOS_CHROME_CANDIDATES: tuple[Path, ...] = (
 
 
 def find_chrome_executable() -> Path | None:
-    """Locate the native Google Chrome binary for manual (non-automated) user login."""
+    """Locate the native Google Chrome binary (macOS, Linux, Windows) for manual user login."""
     for candidate in MACOS_CHROME_CANDIDATES:
         if candidate.is_file():
             return candidate
-    for bin_name in ("google-chrome", "google-chrome-stable", "chromium"):
+    for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_var)
+        if base:
+            win_chrome = Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+            if win_chrome.is_file():
+                return win_chrome
+    for bin_name in ("google-chrome", "google-chrome-stable", "chromium", "chrome"):
         found = shutil.which(bin_name)
         if found:
             return Path(found)

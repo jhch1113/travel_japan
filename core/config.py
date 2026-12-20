@@ -91,6 +91,14 @@ class AppSettings(BaseSettings):
         }
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
 def get_settings() -> AppSettings:
-    """Load current application settings from environment / .env."""
+    """Load current application settings from cwd `.env`, falling back to project-root `.env`."""
+    if Path(".env").exists():
+        return AppSettings()
+    root_env = PROJECT_ROOT / ".env"
+    if root_env.exists():
+        return AppSettings(_env_file=root_env)  # type: ignore[call-arg]
     return AppSettings()

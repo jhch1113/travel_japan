@@ -224,7 +224,7 @@ class AirbnbBrowserProvider(BaseProvider):
 
         if not self.profile_manager.is_profile_initialized("airbnb"):
             batch.notes.append(
-                "Airbnb Chrome 프로필이 초기화되지 않았습니다. `.venv/bin/stayfinder auth prepare airbnb`를 먼저 실행하세요."
+                "Airbnb Chrome 프로필이 초기화되지 않았습니다. `uv run stayfinder auth login --provider airbnb`를 먼저 실행하세요."
             )
             for rid in clean_ids:
                 batch.listings.append(
