@@ -1,0 +1,138 @@
+"""Filtered search deeplink generator for all 5 platforms (works in both public_api & local_personal modes)."""
+
+from __future__ import annotations
+
+from urllib.parse import urlencode
+
+from core.models.query import CITY_DEFAULTS, DateStay, PlatformId, SearchQuery
+from core.models.result import PlatformDeeplink
+
+
+AIRBNB_QUERY_NAMES: dict[str, str] = {
+    "tokyo": "Tokyo--Japan",
+    "osaka": "Osaka--Japan",
+    "kyoto": "Kyoto--Japan",
+    "fukuoka": "Fukuoka--Japan",
+    "sapporo": "Sapporo--Hokkaido--Japan",
+}
+
+
+def build_platform_deeplink(
+    provider: PlatformId,
+    query: SearchQuery,
+    stay: DateStay,
+) -> PlatformDeeplink:
+    """Construct a deterministic search URL pre-populated with dates, 1+ adults, and private room/bath filters."""
+    city_key = query.location.city.lower()
+    city_meta = CITY_DEFAULTS.get(city_key, {"display_en": query.location.city.title(), "display_ja": query.location.city})
+    city_en = str(city_meta.get("display_en", query.location.city.title()))
+    adults = query.room.adults
+    ci = stay.checkin.isoformat()
+    co = stay.checkout.isoformat()
+
+    if provider == PlatformId.AIRBNB:
+        place_slug = AIRBNB_QUERY_NAMES.get(city_key, f"{city_en}--Japan")
+        params: list[tuple[str, str]] = [
+            ("checkin", ci),
+            ("checkout", co),
+            ("adults", str(adults)),
+            ("room_types[]", "Entire home/apt"),
+            ("min_bathrooms", "1"),
+            ("currency", "JPY"),
+            ("price_filter_input_type", "2"),  # Display total price before taxes/with fees
+        ]
+        url = f"https://www.airbnb.com/s/{place_slug}/homes?{urlencode(params)}"
+        summary = "집 전체(Entire home/apt) + 욕실 1개 이상 + 총액 표시(JPY)"
+
+    elif provider == PlatformId.BOOKING:
+        # nflt: privacy_type=3 (Entire place) / roomfacility=38 (Private bathroom), ht_id=204 (Hotels)
+        nflt_parts = []
+        if query.room.private_bathroom_only:
+            nflt_parts.append("roomfacility=38")  # Private bathroom
+        params_dict = {
+            "ss": f"{city_en}, Japan",
+            "checkin": ci,
+            "checkout": co,
+            "group_adults": str(adults),
+            "no_rooms": "1",
+            "selected_currency": "JPY",
+            "order": "price",
+        }
+        if nflt_parts:
+            params_dict["nflt"] = ";".join(nflt_parts)
+        url = f"https://www.booking.com/searchresults.html?{urlencode(params_dict)}"
+        summary = "전용 욕실(roomfacility=38) + 최저가순 정렬(JPY)"
+
+    elif provider == PlatformId.AGODA:
+        params_dict = {
+            "textToSearch": f"{city_en} Japan",
+            "checkIn": ci,
+            "checkOut": co,
+            "rooms": "1",
+            "adults": str(adults),
+            "currencyCode": "JPY",
+            "sort": "priceLowToHigh",
+        }
+        url = f"https://www.agoda.com/search?{urlencode(params_dict)}"
+        summary = f"성인 {adults}명 1실 + 최저가순 정렬(JPY)"
+
+    elif provider == PlatformId.HOTELS:
+        params_dict = {
+            "destination": f"{city_en}, Japan",
+            "startDate": ci,
+            "endDate": co,
+            "d1": ci,
+            "d2": co,
+            "adults": str(adults),
+            "rooms": "1",
+            "sort": "PRICE_LOW_TO_HIGH",
+            "currency": "JPY",
+        }
+        url = f"https://jp.hotels.com/Hotel-Search?{urlencode(params_dict)}"
+        summary = f"성인 {adults}명 1실 + 총액 최저가순 정렬(JPY)"
+
+    else:  # PlatformId.RAKUTEN
+        params_dict = {
+            "f_nen1": f"{stay.checkin.year:04d}",
+            "f_tuki1": f"{stay.checkin.month:02d}",
+            "f_hi1": f"{stay.checkin.day:02d}",
+            "f_nen2": f"{stay.checkout.year:04d}",
+            "f_tuki2": f"{stay.checkout.month:02d}",
+            "f_hi2": f"{stay.checkout.day:02d}",
+            "f_otona_su": str(adults),
+            "f_heya_su": "1",
+            "f_sort": "hotel_kin_low",
+            "f_kin2": "0",
+        }
+        if city_key in CITY_DEFAULTS:
+            params_dict["f_chu"] = str(CITY_DEFAULTS[city_key]["rakuten_middle"])
+        url = f"https://search.travel.rakuten.co.jp/ds/vacant/searchVacant?{urlencode(params_dict)}"
+        summary = f"라쿠텐 트래블 성인 {adults}명 1실 + 요금 낮은순"
+
+    return PlatformDeeplink(
+        provider=provider,
+        checkin=stay.checkin,
+        checkout=stay.checkout,
+        adults=adults,
+        city=city_key,
+        url=url,
+        applied_filters_summary=summary,
+    )
+
+
+def build_all_platform_deeplinks(
+    query: SearchQuery,
+    stays: list[DateStay],
+) -> list[PlatformDeeplink]:
+    """Generate filtered search URLs across all 5 target platforms for the given stay intervals."""
+    links: list[PlatformDeeplink] = []
+    for stay in stays:
+        for provider in (
+            PlatformId.RAKUTEN,
+            PlatformId.BOOKING,
+            PlatformId.AGODA,
+            PlatformId.HOTELS,
+            PlatformId.AIRBNB,
+        ):
+            links.append(build_platform_deeplink(provider, query, stay))
+    return links

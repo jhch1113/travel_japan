@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "japan-stayfinder": {
+      "command": "uv",
+      "args": ["run", "stayfinder-mcp"],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

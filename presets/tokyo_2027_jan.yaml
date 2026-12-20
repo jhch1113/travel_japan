@@ -1,0 +1,33 @@
+# Tokyo Solo Trip - January 2027 Sliding Window Preset
+preset_name: tokyo_2027_jan
+description: "2027년 1월 초 도쿄 1인 독실·전용욕실 실질 최저가 탐색 (신주쿠·시부야 접근성 우선, 역 도보 10분 & 편의점/마트 5분 이내)"
+
+date_window:
+  range_start: "2027-01-03"
+  range_end: "2027-01-12"
+  window_end_basis: "checkout"   # checkout: 01-12까지 체크아웃 (6개 4박 구간), checkin: 01-12 체크인까지 허용
+  nights: 4                      # 기본 4박 5일 (CLI --nights 옵션으로 변경 가능)
+  smart_top_k_windows: 3         # 일본 공휴일(1/11 성인의 날 연휴 등) + 라쿠텐 시세로 상위 3개 저렴한 구간 우선 선별
+
+location:
+  city: "tokyo"
+  country_code: "JP"
+  center_lat: 35.6896            # 신주쿠 기준 중심 좌표
+  center_lon: 139.7006
+  priority_hubs:
+    - "shinjuku"
+    - "shibuya"
+  max_station_walk_minutes: 10
+  max_station_distance_m: 800
+  require_convenience_or_mart: true
+  max_convenience_or_mart_distance_m: 400
+
+room:
+  adults: 1
+  private_room_only: true
+  private_bathroom_only: true
+  include_unknown_bathroom_in_review: true
+  min_room_sqm: null             # 방 크기는 무관
+
+sort_by: "total_price_asc"       # 세금·청소비 등을 반영한 총액 최저가순
+verify_top_n: 5                  # local_personal 모드에서 로그인 회원가를 재확인할 상위 후보 개수

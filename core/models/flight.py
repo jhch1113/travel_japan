@@ -1,0 +1,165 @@
+"""Flight search and combined Flight+Stay trip comparison models (Pydantic v2)."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from pydantic import BaseModel, Field
+
+
+class FlightDeeplink(BaseModel):
+    """Pre-filtered flight search deeplink for a specific flight meta-search platform."""
+
+    platform: str
+    platform_label: str
+    outbound_date: date
+    return_date: date
+    origin: str
+    destination: str
+    url: str
+    filter_summary: str
+
+
+class FlightLeg(BaseModel):
+    """A single flight segment."""
+
+    departure_airport_id: str
+    departure_airport_name: str = ""
+    departure_time: str = ""
+    arrival_airport_id: str
+    arrival_airport_name: str = ""
+    arrival_time: str = ""
+    airline: str = ""
+    flight_number: str = ""
+    duration_min: int | None = None
+
+
+class FlightOffer(BaseModel):
+    """A normalized round-trip flight itinerary from Google Flights (SerpApi)."""
+
+    outbound_date: date
+    return_date: date
+    origin: str
+    destination: str
+    price_krw: int
+    price_jpy: int
+    airlines: list[str] = Field(default_factory=list)
+    stops: int = 0
+    total_duration_min: int | None = None
+    is_best_flight: bool = False
+    legs: list[FlightLeg] = Field(default_factory=list)
+    extensions: list[str] = Field(default_factory=list)
+    booking_url: str | None = None
+    from_cache: bool = False
+
+
+class FlightPriceInsights(BaseModel):
+    """Google Flights price level telemetry when available."""
+
+    lowest_price_krw: int | None = None
+    price_level: str | None = None  # "low" | "typical" | "high"
+    typical_low_krw: int | None = None
+    typical_high_krw: int | None = None
+
+
+class FlightWindowResult(BaseModel):
+    """Flight search result for one specific outbound/return date pair."""
+
+    outbound_date: date
+    return_date: date
+    nights: int
+    origin: str
+    destination: str
+    status: str = "ok"  # ok | skipped | dry_run | error
+    from_cache: bool = False
+    error_message: str | None = None
+    lowest_price_krw: int | None = None
+    lowest_price_jpy: int | None = None
+    cheapest_offer: FlightOffer | None = None
+    offers: list[FlightOffer] = Field(default_factory=list)
+    price_insights: FlightPriceInsights | None = None
+    deeplinks: list[FlightDeeplink] = Field(default_factory=list)
+
+
+class FlightSearchReport(BaseModel):
+    """Report returned by `search_flights` across 1 or more date windows."""
+
+    city: str
+    origin: str
+    destination: str
+    adults: int
+    nonstop_only: bool
+    jpy_to_krw_rate: float
+    dry_run: bool = False
+    serpapi_calls_planned: int = 0
+    serpapi_cache_hits: int = 0
+    serpapi_calls_made: int = 0
+    windows: list[FlightWindowResult] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class TripWindowSummary(BaseModel):
+    """Combined Flight (round-trip) + Stay (N nights) comparison for a single date window."""
+
+    checkin: date
+    checkout: date
+    nights: int
+    holiday_names: list[str] = Field(default_factory=list)
+    weekend_or_holiday_nights: int = 0
+    calendar_surge_score: float = 0.0
+
+    # Cheapest flight summary
+    flight_price_krw: int | None = None
+    flight_price_jpy: int | None = None
+    flight_airline: str | None = None
+    flight_stops: int | None = None
+    flight_duration_min: int | None = None
+    flight_price_level: str | None = None
+
+    # Cheapest qualifying stay summary
+    stay_name: str | None = None
+    stay_platform: str | None = None
+    stay_bathroom_status: str | None = None
+    stay_rating: float | None = None
+    stay_total_krw: int | None = None
+    stay_total_jpy: int | None = None
+    stay_per_night_krw: int | None = None
+    stay_count_confirmed: int = 0
+    stay_count_unknown: int = 0
+
+    # Combined total (Flight + Stay)
+    combined_total_krw: int | None = None
+    combined_total_jpy: int | None = None
+    delta_from_cheapest_krw: int | None = None
+
+    flight_deeplinks: list[FlightDeeplink] = Field(default_factory=list)
+    stay_deeplink_urls: dict[str, str] = Field(default_factory=dict)
+
+
+class TripComparisonReport(BaseModel):
+    """Combined Flight + Stay sliding window optimizer report (`compare_trip_windows`)."""
+
+    city: str
+    origin: str
+    destination: str
+    range_start: date
+    range_end: date
+    nights: int
+    adults: int
+    nonstop_only: bool
+    jpy_to_krw_rate: float
+    dry_run: bool = False
+
+    # Transparent quota accounting
+    total_windows: int = 0
+    flight_serpapi_calls_needed: int = 0
+    flight_cache_hits: int = 0
+    hotel_serpapi_calls_needed: int = 0
+    hotel_cache_hits: int = 0
+    total_serpapi_calls_needed: int = 0
+    serpapi_calls_made: int = 0
+
+    best_window_label: str | None = None
+    windows: list[TripWindowSummary] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

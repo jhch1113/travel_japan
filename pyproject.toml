@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stayfinder"
+version = "0.1.0"
+description = "Japan hotel & stay lowest-price search, comparison, and verification tool (CLI + FastMCP + Web-ready core)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "StayFinder Contributors" }
+]
+dependencies = [
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "httpx>=0.27.0",
+    "pyyaml>=6.0.1",
+    "typer>=0.12.3",
+    "rich>=13.7.1",
+    "mcp>=1.2.0",
+    "playwright>=1.46.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.7",
+    "respx>=0.21.1",
+]
+web = [
+    "fastapi>=0.111.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.scripts]
+stayfinder = "interfaces.cli:app"
+stayfinder-mcp = "interfaces.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["core", "interfaces"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

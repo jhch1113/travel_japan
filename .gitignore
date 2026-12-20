@@ -1,0 +1,47 @@
+# Secrets & environment configuration
+.env
+.env.*
+!.env.example
+.agents/mcp_config.json
+
+# Personal browser profiles, cookies, session storage (NEVER COMMIT)
+.browser_profile/
+browser_profile/
+*.cookies
+*storage_state*.json
+
+# Local SQLite caches & databases
+.cache/
+cache/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-journal
+
+# User search exports & runtime logs
+outputs/
+exports/
+logs/
+*.log
+
+# Python & packaging artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# macOS / IDE metadata
+.DS_Store
+.idea/
+.vscode/

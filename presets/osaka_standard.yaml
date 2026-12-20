@@ -1,0 +1,36 @@
+# Osaka Standard Sliding Window Preset (Umeda / Namba hubs)
+preset_name: osaka_standard
+description: "오사카 독실·전용욕실 실질 최저가 탐색 (우메다·난바 권역, 도미토리·게스트하우스 제외)"
+
+date_window:
+  range_start: "2027-01-03"
+  range_end: "2027-01-12"
+  window_end_basis: "checkout"
+  nights: 4
+  smart_top_k_windows: 3
+
+location:
+  city: "osaka"
+  country_code: "JP"
+  center_lat: 34.6687
+  center_lon: 135.5013
+  priority_hubs:
+    - "namba"
+    - "umeda"
+  max_station_walk_minutes: 10
+  max_station_distance_m: 800
+  require_convenience_or_mart: true
+  max_convenience_or_mart_distance_m: 400
+
+room:
+  adults: 1
+  private_room_only: true
+  private_bathroom_only: true
+  exclude_guesthouses: true
+  include_unknown_bathroom_in_review: true
+  min_room_sqm: null
+
+sort_by: "total_price_asc"
+use_live_fx: true
+detail_top_n: 0
+verify_top_n: 5
