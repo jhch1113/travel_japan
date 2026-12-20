@@ -152,6 +152,196 @@ def _build_query(
     )
 
 
+def _strip_none(d: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in d.items() if v is not None and v != [] and v != {}}
+
+
+def _compact_stay(stay: Any) -> dict[str, Any]:
+    """Token-efficient projection of `MergedStay` preserving all decision-relevant facts."""
+    platform_prices: dict[str, int] = {}
+    login_contexts: set[str] = set()
+    for off in stay.offers:
+        prov = off.provider.value
+        tot = off.price.total_price_jpy
+        if prov not in platform_prices or tot < platform_prices[prov]:
+            platform_prices[prov] = tot
+        if off.login_context.value != "anonymous_public_api":
+            login_contexts.add(off.login_context.value)
+
+    nb = stay.nearby
+    return _strip_none(
+        {
+            "name": stay.canonical_name,
+            "name_ja": stay.canonical_name_ja,
+            "checkin": stay.checkin.isoformat(),
+            "checkout": stay.checkout.isoformat(),
+            "nights": stay.nights,
+            "area": stay.area_name,
+            "rating": stay.rating,
+            "bathroom": stay.bathroom_status.value,
+            "best_provider": stay.best_provider.value,
+            "total_jpy": stay.best_total_jpy,
+            "total_krw": stay.best_total_krw,
+            "per_night_jpy": stay.best_per_night_jpy,
+            "per_night_krw": stay.best_per_night_krw,
+            "price_change_jpy": stay.price_change_jpy,
+            "platform_prices_jpy": platform_prices if len(platform_prices) > 1 else None,
+            "station": nb.nearest_station_name,
+            "station_walk_min": nb.estimated_station_walk_minutes,
+            "conv_400m": nb.convenience_count_within_400m or None,
+            "mart_400m": nb.supermarket_count_within_400m or None,
+            "hub_match": True if nb.priority_hub_matched else None,
+            "location_precision": (
+                stay.location_precision.value
+                if stay.location_precision.value != "exact"
+                else None
+            ),
+            "login_contexts": sorted(login_contexts) or None,
+            "url": stay.best_deeplink_url,
+        }
+    )
+
+
+def _compact_window_quote(w: Any) -> dict[str, Any]:
+    return _strip_none(
+        {
+            "checkin": w.checkin.isoformat(),
+            "checkout": w.checkout.isoformat(),
+            "nights": w.nights,
+            "holidays": w.holiday_names,
+            "peak_nights": w.weekend_or_holiday_nights,
+            "surge_score": w.calendar_surge_score,
+            "rakuten_min_jpy": w.rakuten_sample_min_jpy,
+            "selected": True if w.selected_for_deep_search else None,
+        }
+    )
+
+
+def _compact_flight_report(report: Any, *, include_all_deeplinks: bool = False) -> dict[str, Any]:
+    windows_out: list[dict[str, Any]] = []
+    for idx, w in enumerate(report.windows):
+        compact_offers = []
+        for off in w.offers:
+            route = " -> ".join(
+                f"{lg.departure_airport_id}({lg.departure_time[-5:]})-{lg.arrival_airport_id}({lg.arrival_time[-5:]})"
+                for lg in off.legs
+            )
+            compact_offers.append(
+                _strip_none(
+                    {
+                        "price_krw": off.price_krw,
+                        "price_jpy": off.price_jpy,
+                        "airlines": off.airlines,
+                        "stops": off.stops,
+                        "duration_min": off.total_duration_min,
+                        "best": True if off.is_best_flight else None,
+                        "route": route or None,
+                        "notes": off.extensions[:2] if off.extensions else None,
+                    }
+                )
+            )
+        w_dict = _strip_none(
+            {
+                "outbound_date": w.outbound_date.isoformat(),
+                "return_date": w.return_date.isoformat(),
+                "nights": w.nights,
+                "status": w.status,
+                "from_cache": True if w.from_cache else None,
+                "error": w.error_message,
+                "lowest_price_krw": w.lowest_price_krw,
+                "lowest_price_jpy": w.lowest_price_jpy,
+                "price_level": (
+                    w.price_insights.price_level if w.price_insights else None
+                ),
+                "offers": compact_offers,
+                "deeplinks": (
+                    {dl.platform: dl.url for dl in w.deeplinks}
+                    if (include_all_deeplinks or idx == 0)
+                    else None
+                ),
+            }
+        )
+        windows_out.append(w_dict)
+
+    return _strip_none(
+        {
+            "city": report.city,
+            "origin": report.origin,
+            "destination": report.destination,
+            "adults": report.adults,
+            "nonstop_only": report.nonstop_only,
+            "fx_rate": report.jpy_to_krw_rate,
+            "dry_run": report.dry_run,
+            "serpapi_calls_planned": report.serpapi_calls_planned,
+            "serpapi_cache_hits": report.serpapi_cache_hits,
+            "serpapi_calls_made": report.serpapi_calls_made,
+            "windows": windows_out,
+            "notes": report.notes,
+        }
+    )
+
+
+def _compact_trip_report(report: Any, *, include_all_deeplinks: bool = False) -> dict[str, Any]:
+    windows_out: list[dict[str, Any]] = []
+    for idx, w in enumerate(report.windows):
+        include_links = include_all_deeplinks or idx == 0
+        windows_out.append(
+            _strip_none(
+                {
+                    "checkin": w.checkin.isoformat(),
+                    "checkout": w.checkout.isoformat(),
+                    "nights": w.nights,
+                    "holidays": w.holiday_names,
+                    "surge_score": w.calendar_surge_score,
+                    "flight_price_krw": w.flight_price_krw,
+                    "flight_airline": w.flight_airline,
+                    "flight_stops": w.flight_stops,
+                    "flight_duration_min": w.flight_duration_min,
+                    "flight_price_level": w.flight_price_level,
+                    "stay_name": w.stay_name,
+                    "stay_platform": w.stay_platform,
+                    "stay_bathroom": w.stay_bathroom_status,
+                    "stay_rating": w.stay_rating,
+                    "stay_total_krw": w.stay_total_krw,
+                    "stay_per_night_krw": w.stay_per_night_krw,
+                    "stay_count_confirmed": w.stay_count_confirmed or None,
+                    "stay_count_unknown": w.stay_count_unknown or None,
+                    "combined_total_krw": w.combined_total_krw,
+                    "delta_from_cheapest_krw": w.delta_from_cheapest_krw,
+                    "flight_deeplinks": (
+                        {dl.platform: dl.url for dl in w.flight_deeplinks}
+                        if include_links and w.flight_deeplinks
+                        else None
+                    ),
+                    "stay_deeplinks": (
+                        w.stay_deeplink_urls if include_links and w.stay_deeplink_urls else None
+                    ),
+                }
+            )
+        )
+
+    return _strip_none(
+        {
+            "city": report.city,
+            "origin": report.origin,
+            "destination": report.destination,
+            "nights": report.nights,
+            "adults": report.adults,
+            "nonstop_only": report.nonstop_only,
+            "fx_rate": report.jpy_to_krw_rate,
+            "dry_run": report.dry_run,
+            "total_windows": report.total_windows,
+            "flight_serpapi_calls_needed": report.flight_serpapi_calls_needed,
+            "hotel_serpapi_calls_needed": report.hotel_serpapi_calls_needed,
+            "total_serpapi_calls_needed": report.total_serpapi_calls_needed,
+            "serpapi_calls_made": report.serpapi_calls_made,
+            "best_window": report.best_window_label,
+            "windows": windows_out,
+            "notes": report.notes,
+        }
+    )
+
+
 @mcp.tool()
 async def search_stays(
     preset_path: str | None = "presets/tokyo_2027_jan.yaml",
@@ -174,9 +364,11 @@ async def search_stays(
     dry_run: bool = False,
     force_refresh: bool = False,
     mock: bool = False,
-    max_results: int = 10,
+    max_results: int = 8,
+    include_markdown: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
-    """조건(독실, 전용 욕실, 도미토리·게스트하우스 제외, 평점/예산, 역 도보 10분, 편의점/마트 400m)을 만족하는 일본 숙소 실질 최저가를 검색·비교합니다."""
+    """조건(독실, 전용 욕실, 도미토리·게스트하우스 제외, 평점/예산, 역 도보 10분, 편의점/마트 400m)을 만족하는 일본 숙소 실질 최저가를 검색·비교합니다. 기본값은 토큰 절약형 슬림 JSON을 반환합니다(원본 전체가 필요하면 verbose=True)."""
     query = _build_query(
         preset_path=preset_path,
         city=city,
@@ -203,25 +395,44 @@ async def search_stays(
     report = await service.search_stays(query)
     safe_limit = max(1, max_results)
 
-    return {
-        "summary_markdown": render_markdown_report(
+    shown_rec = report.recommended_stays[:safe_limit]
+    shown_unk = report.review_unknown_bathroom_stays[:5]
+
+    if include_markdown:
+        summary_md = render_markdown_report(
             report, max_stays=safe_limit, max_unknown_stays=5
-        ),
-        "recommended_count": len(report.recommended_stays),
-        "review_unknown_count": len(report.review_unknown_bathroom_stays),
-        "excluded_budget_or_rating_count": report.excluded_budget_or_rating_count,
-        "exchange_rate_jpy_to_krw": report.query.jpy_to_krw_rate,
-        "dry_run_estimate": (
-            report.dry_run_estimate.model_dump() if report.dry_run_estimate else None
-        ),
-        "provider_statuses": [s.model_dump() for s in report.provider_statuses],
-        "top_stays": [
-            s.model_dump(mode="json") for s in report.recommended_stays[:safe_limit]
-        ],
-        "review_unknown_stays": [
-            s.model_dump(mode="json") for s in report.review_unknown_bathroom_stays[:5]
-        ],
-    }
+        )
+    else:
+        summary_md = (
+            f"{report.query.location.city.upper()} | "
+            f"조건 충족 숙소 총 {len(report.recommended_stays)}건 중 상위 {len(shown_rec)}건 "
+            f"(전용욕실 미확정 {len(report.review_unknown_bathroom_stays)}건, "
+            f"환율 1 JPY={report.query.jpy_to_krw_rate} KRW)"
+        )
+
+    return _strip_none(
+        {
+            "summary_markdown": summary_md,
+            "recommended_count": len(report.recommended_stays),
+            "review_unknown_count": len(report.review_unknown_bathroom_stays),
+            "excluded_budget_or_rating_count": report.excluded_budget_or_rating_count,
+            "exchange_rate_jpy_to_krw": report.query.jpy_to_krw_rate,
+            "dry_run_estimate": (
+                report.dry_run_estimate.model_dump() if report.dry_run_estimate else None
+            ),
+            "provider_statuses": [
+                _strip_none(s.model_dump()) for s in report.provider_statuses
+            ],
+            "top_stays": [
+                s.model_dump(mode="json") if verbose else _compact_stay(s)
+                for s in shown_rec
+            ],
+            "review_unknown_stays": [
+                s.model_dump(mode="json") if verbose else _compact_stay(s)
+                for s in shown_unk
+            ],
+        }
+    )
 
 
 @mcp.tool()
@@ -249,9 +460,11 @@ async def recommend_cheapest_dates(
     return {
         "city": query.location.city,
         "nights": query.date_window.nights,
-        "windows": [w.model_dump(mode="json") for w in windows],
+        "windows": [_compact_window_quote(w) for w in windows],
         "recommended_windows": [
-            w.model_dump(mode="json") for w in windows if w.selected_for_deep_search
+            f"{w.checkin.isoformat()} ~ {w.checkout.isoformat()}"
+            for w in windows
+            if w.selected_for_deep_search
         ],
     }
 
@@ -287,7 +500,14 @@ async def get_filtered_deeplinks(
     return {
         "checkin": ci.isoformat(),
         "checkout": co.isoformat(),
-        "deeplinks": [lnk.model_dump(mode="json") for lnk in links],
+        "deeplinks": [
+            {
+                "provider": lnk.provider.value,
+                "summary": lnk.applied_filters_summary,
+                "url": lnk.url,
+            }
+            for lnk in links
+        ],
     }
 
 
@@ -296,6 +516,7 @@ async def verify_top_candidates_logged_in(
     preset_path: str | None = "presets/tokyo_2027_jan.yaml",
     top_n: int = 5,
     mock: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """[local_personal 전용] 1차 탐색 상위 N개 후보를 내 로그인 Chrome 세션으로 열어 회원 할인가(Genius/VIP 등)를 재확인합니다."""
     if top_n < 1 or top_n > 20:
@@ -320,8 +541,11 @@ async def verify_top_candidates_logged_in(
     )
     return {
         "verified_count": len(verified_stays),
-        "statuses": [s.model_dump() for s in statuses],
-        "verified_stays": [s.model_dump(mode="json") for s in verified_stays],
+        "statuses": [_strip_none(s.model_dump()) for s in statuses],
+        "verified_stays": [
+            s.model_dump(mode="json") if verbose else _compact_stay(s)
+            for s in verified_stays
+        ],
     }
 
 
@@ -391,7 +615,21 @@ async def inspect_airbnb_listings(
         mode=ExecutionMode.LOCAL_PERSONAL,
         locale=locale,
     )
-    return batch.model_dump(mode="json")
+    return _strip_none(
+        {
+            "checkin": batch.checkin.isoformat(),
+            "checkout": batch.checkout.isoformat(),
+            "nights": batch.nights,
+            "fx_rate": batch.jpy_to_krw_rate,
+            "inspected_count": batch.inspected_count,
+            "paused_challenge": True if batch.paused_challenge else None,
+            "notes": batch.notes,
+            "listings": [
+                _strip_none(item.model_dump(mode="json", exclude={"inspected_at"}))
+                for item in batch.listings
+            ],
+        }
+    )
 
 
 @mcp.tool()
@@ -410,6 +648,9 @@ async def search_flights(
     dry_run: bool = True,
     force_refresh: bool = False,
     mock: bool = False,
+    max_offers_per_window: int = 3,
+    include_all_deeplinks: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Google Flights(SerpApi)로 날짜 범위 내 N박 왕복 항공권 최저가와 4대 항공권 플랫폼(Google Flights·네이버항공·스카이스캐너·트립닷컴) 딥링크를 조회합니다. 기본값 dry_run=True로 예상 SerpApi 호출 수를 먼저 확인합니다."""
     try:
@@ -442,8 +683,11 @@ async def search_flights(
         dry_run=dry_run,
         force_refresh=force_refresh,
         mock=mock,
+        max_offers_per_window=max(1, min(max_offers_per_window, 8)),
     )
-    return report.model_dump(mode="json")
+    if verbose:
+        return report.model_dump(mode="json")
+    return _compact_flight_report(report, include_all_deeplinks=include_all_deeplinks)
 
 
 @mcp.tool()
@@ -469,6 +713,8 @@ async def compare_trip_windows(
     dry_run: bool = True,
     force_refresh: bool = False,
     mock: bool = False,
+    include_all_deeplinks: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """날짜 범위 내 모든 N박 슬라이딩 구간의 [왕복 항공권 최저가 + 조건충족 숙소 N박 최저가 = 합산 총 여행경비]를 한 번에 비교·정렬합니다. 기본값 dry_run=True로 예상 SerpApi 호출 수(항공+숙소)를 먼저 확인합니다."""
     try:
@@ -514,7 +760,9 @@ async def compare_trip_windows(
         force_refresh=force_refresh,
         mock=mock,
     )
-    return report.model_dump(mode="json")
+    if verbose:
+        return report.model_dump(mode="json")
+    return _compact_trip_report(report, include_all_deeplinks=include_all_deeplinks)
 
 
 def main() -> None:

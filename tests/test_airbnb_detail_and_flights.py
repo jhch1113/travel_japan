@@ -314,3 +314,20 @@ async def test_mcp_new_tools_smoke() -> None:
 
     with pytest.raises(ValueError):
         await mcp_server.inspect_airbnb_listings(room_ids=[], checkin="2027-01-04", checkout="2027-01-10")
+
+
+async def test_mcp_compact_responses_dramatically_reduce_payload_size() -> None:
+    compact_stays = await mcp_server.search_stays(mock=True)
+    verbose_stays = await mcp_server.search_stays(mock=True, include_markdown=True, verbose=True)
+    assert len(json.dumps(compact_stays, ensure_ascii=False)) < len(json.dumps(verbose_stays, ensure_ascii=False)) * 0.25
+
+    compact_trip = await mcp_server.compare_trip_windows(
+        range_start="2027-01-04", range_end="2027-01-12", nights=6, dry_run=False, mock=True
+    )
+    verbose_trip = await mcp_server.compare_trip_windows(
+        range_start="2027-01-04", range_end="2027-01-12", nights=6, dry_run=False, mock=True, verbose=True
+    )
+    assert len(json.dumps(compact_trip, ensure_ascii=False)) < len(json.dumps(verbose_trip, ensure_ascii=False)) * 0.5
+    # Best window includes deeplinks, non-best windows omit them by default
+    assert "flight_deeplinks" in compact_trip["windows"][0]
+    assert "flight_deeplinks" not in compact_trip["windows"][1]
