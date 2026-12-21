@@ -163,3 +163,79 @@ class TripComparisonReport(BaseModel):
     windows: list[TripWindowSummary] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class CompactOneWayLeg(BaseModel):
+    """Minimal token-efficient snapshot of a single one-way flight option."""
+
+    flight_date: date
+    airline: str
+    flight_number: str | None = None
+    dep_airport: str
+    arr_airport: str
+    dep_time: str  # HH:MM (or YYYY-MM-DD HH:MM)
+    arr_time: str
+    duration_min: int | None = None
+    stops: int = 0
+    price_krw: int
+    price_jpy: int
+
+
+class FlightMatrixDaySnapshot(BaseModel):
+    """Cached one-way offers for a single date & direction (outbound or return)."""
+
+    flight_date: date
+    direction: str  # "outbound" | "return"
+    origin: str
+    destination: str
+    time_window: str | None = None
+    status: str = "ok"  # ok | cached | dry_run | empty | skipped | error
+    error_message: str | None = None
+    lowest_price_krw: int | None = None
+    previous_lowest_krw: int | None = None
+    price_delta_krw: int | None = None
+    offers: list[CompactOneWayLeg] = Field(default_factory=list)
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class FlightMatrixPair(BaseModel):
+    """Locally computed outbound + return combination from cached one-way matrix."""
+
+    outbound_date: date
+    return_date: date
+    nights: int
+    total_price_krw: int
+    total_price_jpy: int
+    same_airline: bool
+    outbound: CompactOneWayLeg
+    inbound: CompactOneWayLeg
+    price_delta_krw: int | None = None
+    delta_from_cheapest_krw: int = 0
+
+
+class FlightMatrixSnapshot(BaseModel):
+    """Persisted one-way split flight matrix JSON (`O(M+N)` calls covering all `M×N` combos)."""
+
+    matrix_id: str
+    city: str
+    origin: str
+    destination: str
+    range_start: date
+    range_end: date
+    min_nights: int
+    max_nights: int | None = None
+    adults: int = 1
+    nonstop_only: bool = True
+    outbound_times: str | None = None
+    return_times: str | None = None
+    jpy_to_krw_rate: float
+    dry_run: bool = False
+    serpapi_calls_planned: int = 0
+    serpapi_cache_hits: int = 0
+    serpapi_calls_made: int = 0
+    json_path: str | None = None
+    outbound_days: dict[str, FlightMatrixDaySnapshot] = Field(default_factory=dict)
+    return_days: dict[str, FlightMatrixDaySnapshot] = Field(default_factory=dict)
+    price_changes: list[dict[str, object]] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

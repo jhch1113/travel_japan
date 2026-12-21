@@ -27,6 +27,7 @@ from core.models.query import (
 from core.pipeline.exporter import render_markdown_report
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
 from core.providers.airbnb_browser import AirbnbBrowserProvider
+from core.services.flight_matrix_service import FlightMatrixService
 from core.services.trip_service import TripPlannerService
 from interfaces.web_api_stub import create_configured_service
 
@@ -643,6 +644,8 @@ async def search_flights(
     adults: int = 1,
     nonstop_only: bool = True,
     max_stops: int | None = None,
+    outbound_times: str | None = None,
+    return_times: str | None = None,
     max_price_krw: int | None = None,
     use_live_fx: bool = True,
     dry_run: bool = True,
@@ -678,6 +681,8 @@ async def search_flights(
         adults=adults,
         nonstop_only=nonstop_only,
         max_stops=max_stops,
+        outbound_times=outbound_times,
+        return_times=return_times,
         max_price_krw=max_price_krw,
         use_live_fx=use_live_fx,
         dry_run=dry_run,
@@ -702,6 +707,8 @@ async def compare_trip_windows(
     adults: int = 1,
     nonstop_only: bool = True,
     max_stops: int | None = None,
+    outbound_times: str | None = None,
+    return_times: str | None = None,
     max_flight_price_krw: int | None = None,
     min_rating: float | None = 7.0,
     max_stay_per_night_krw: int | None = None,
@@ -748,6 +755,8 @@ async def compare_trip_windows(
         adults=adults,
         nonstop_only=nonstop_only,
         max_stops=max_stops,
+        outbound_times=outbound_times,
+        return_times=return_times,
         max_flight_price_krw=max_flight_price_krw,
         min_rating=min_rating,
         max_stay_per_night_krw=max_stay_per_night_krw,
@@ -763,6 +772,195 @@ async def compare_trip_windows(
     if verbose:
         return report.model_dump(mode="json")
     return _compact_trip_report(report, include_all_deeplinks=include_all_deeplinks)
+
+
+def _compact_matrix_pair(pair: Any) -> dict[str, Any]:
+    o = pair.outbound
+    r = pair.inbound
+    out_fno = f" {o.flight_number}" if o.flight_number else ""
+    ret_fno = f" {r.flight_number}" if r.flight_number else ""
+    return _strip_none(
+        {
+            "dates": f"{pair.outbound_date.isoformat()}~{pair.return_date.isoformat()}",
+            "nights": pair.nights,
+            "total_krw": pair.total_price_krw,
+            "total_jpy": pair.total_price_jpy,
+            "delta_krw": pair.delta_from_cheapest_krw or None,
+            "price_change_krw": pair.price_delta_krw if pair.price_delta_krw else None,
+            "same_airline": pair.same_airline,
+            "out": f"{o.dep_airport} {o.dep_time}->{o.arr_airport} {o.arr_time} {o.airline}{out_fno} (₩{o.price_krw:,})",
+            "ret": f"{r.dep_airport} {r.dep_time}->{r.arr_airport} {r.arr_time} {r.airline}{ret_fno} (₩{r.price_krw:,})",
+        }
+    )
+
+
+def _compact_matrix_report(
+    snap: Any, pairs: list[Any], *, verbose: bool = False
+) -> dict[str, Any]:
+    if verbose:
+        return {
+            "snapshot": snap.model_dump(mode="json", exclude_none=True),
+            "top_combinations": [p.model_dump(mode="json") for p in pairs],
+        }
+    out_summary = {
+        d: _strip_none(
+            {
+                "status": day.status,
+                "lowest_krw": day.lowest_price_krw,
+                "delta_krw": day.price_delta_krw if day.price_delta_krw else None,
+                "top": (
+                    f"{day.offers[0].airline} {day.offers[0].dep_time}->{day.offers[0].arr_time}"
+                    if day.offers
+                    else None
+                ),
+            }
+        )
+        for d, day in sorted(snap.outbound_days.items())
+    }
+    ret_summary = {
+        d: _strip_none(
+            {
+                "status": day.status,
+                "lowest_krw": day.lowest_price_krw,
+                "delta_krw": day.price_delta_krw if day.price_delta_krw else None,
+                "top": (
+                    f"{day.offers[0].airline} {day.offers[0].dep_time}->{day.offers[0].arr_time}"
+                    if day.offers
+                    else None
+                ),
+            }
+        )
+        for d, day in sorted(snap.return_days.items())
+    }
+    return _strip_none(
+        {
+            "matrix_id": snap.matrix_id,
+            "route": f"{snap.origin} -> {snap.destination}",
+            "range": f"{snap.range_start.isoformat()} ~ {snap.range_end.isoformat()}",
+            "min_nights": snap.min_nights,
+            "max_nights": snap.max_nights,
+            "outbound_times": snap.outbound_times,
+            "return_times": snap.return_times,
+            "dry_run": snap.dry_run,
+            "serpapi": {
+                "planned": snap.serpapi_calls_planned,
+                "cache_hits": snap.serpapi_cache_hits,
+                "made": snap.serpapi_calls_made,
+            },
+            "json_path": snap.json_path,
+            "price_changes": snap.price_changes or None,
+            "outbound_days": out_summary,
+            "return_days": ret_summary,
+            "top_combinations": [_compact_matrix_pair(p) for p in pairs] or None,
+            "notes": snap.notes or None,
+        }
+    )
+
+
+@mcp.tool()
+async def build_flight_matrix(
+    city: str = "tokyo",
+    origin: str = "ICN,GMP",
+    arrival_id: str | None = None,
+    range_start: str = "2027-01-03",
+    range_end: str = "2027-01-11",
+    min_nights: int = 5,
+    max_nights: int | None = None,
+    adults: int = 1,
+    nonstop_only: bool = True,
+    outbound_times: str | None = "5,11",
+    return_times: str | None = "12,23",
+    max_offers_per_day: int = 5,
+    top_k: int = 8,
+    use_live_fx: bool = True,
+    dry_run: bool = True,
+    force_refresh: bool = False,
+    mock: bool = False,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """출발일·귀국일 편도(type=2)를 분리 조회해 지정 시간대만 경량 JSON으로 저장하고, 모든 N박 왕복 조합과 직전 대비 가격 변동(diff)을 로컬 계산합니다. 기본값 dry_run=True로 예상 SerpApi 호출 수(O(M+N))를 먼저 확인합니다."""
+    try:
+        rs = date.fromisoformat(range_start)
+        re_d = date.fromisoformat(range_end)
+    except ValueError as exc:
+        raise ValueError(
+            "range_start/range_end 날짜 형식이 올바르지 않습니다(YYYY-MM-DD)."
+        ) from exc
+    if adults < 1 or adults > 9:
+        raise ValueError(f"adults는 1~9 사이 정수여야 합니다 (입력값: {adults}).")
+
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+    svc = FlightMatrixService(settings, cache)
+    snap = await svc.build_matrix(
+        city=city,
+        origin=origin,
+        arrival_id=arrival_id,
+        range_start=rs,
+        range_end=re_d,
+        min_nights=min_nights,
+        max_nights=max_nights,
+        adults=adults,
+        nonstop_only=nonstop_only,
+        outbound_times=outbound_times,
+        return_times=return_times,
+        max_offers_per_day=max(1, min(max_offers_per_day, 10)),
+        use_live_fx=use_live_fx,
+        dry_run=dry_run,
+        force_refresh=force_refresh,
+        mock=mock,
+    )
+    pairs = [] if dry_run else svc.query_combinations(snap, top_k=max(1, min(top_k, 20)))
+    return _compact_matrix_report(snap, pairs, verbose=verbose)
+
+
+@mcp.tool()
+async def query_flight_matrix(
+    matrix_id: str | None = None,
+    min_nights: int | None = None,
+    max_nights: int | None = None,
+    max_total_krw: int | None = None,
+    same_airline_only: bool = False,
+    include_airlines: list[str] | None = None,
+    exclude_airlines: list[str] | None = None,
+    exclude_outbound_dates: list[str] | None = None,
+    exclude_return_dates: list[str] | None = None,
+    top_k: int = 10,
+) -> dict[str, Any]:
+    """[API 호출 0회 · 초저토큰] 로컬에 저장된 편도 항공권 매트릭스 JSON에서 박수·예산·항공사·제외날짜 조건으로 왕복 조합을 즉시 필터링·정렬합니다. matrix_id 생략 시 가장 최근 저장된 매트릭스를 사용하거나 목록을 반환합니다."""
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+    svc = FlightMatrixService(settings, cache)
+
+    if not matrix_id:
+        saved = svc.list_matrices()
+        if not saved:
+            return {"count": 0, "matrices": [], "note": "저장된 항공권 매트릭스가 없습니다. 먼저 build_flight_matrix를 실행하세요."}
+        matrix_id = str(saved[0]["matrix_id"])
+
+    snap = svc.load_matrix(matrix_id)
+    pairs = svc.query_combinations(
+        snap,
+        min_nights=min_nights,
+        max_nights=max_nights,
+        max_total_krw=max_total_krw,
+        same_airline_only=same_airline_only,
+        include_airlines=include_airlines,
+        exclude_airlines=exclude_airlines,
+        exclude_outbound_dates=exclude_outbound_dates,
+        exclude_return_dates=exclude_return_dates,
+        top_k=max(1, min(top_k, 25)),
+    )
+    return _strip_none(
+        {
+            "matrix_id": snap.matrix_id,
+            "route": f"{snap.origin} -> {snap.destination}",
+            "updated_at": snap.updated_at.isoformat(),
+            "serpapi_calls_made": 0,
+            "count": len(pairs),
+            "combinations": [_compact_matrix_pair(p) for p in pairs],
+        }
+    )
 
 
 def main() -> None:

@@ -18,8 +18,10 @@ import httpx
 from core.cache.sqlite_cache import SQLiteCache, make_cache_key
 from core.config import AppSettings
 from core.models.flight import (
+    CompactOneWayLeg,
     FlightDeeplink,
     FlightLeg,
+    FlightMatrixDaySnapshot,
     FlightOffer,
     FlightPriceInsights,
     FlightWindowResult,
@@ -249,6 +251,8 @@ class SerpApiFlightsProvider:
         adults: int = 1,
         nonstop_only: bool = True,
         max_stops: int | None = None,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
         currency: str = "KRW",
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -274,6 +278,11 @@ class SerpApiFlightsProvider:
         elif nonstop_only:
             params["stops"] = 1
 
+        if outbound_times and outbound_times.strip():
+            params["outbound_times"] = outbound_times.strip()
+        if return_times and return_times.strip():
+            params["return_times"] = return_times.strip()
+
         api_key = self.settings.get_serpapi_key()
         if api_key:
             params["api_key"] = api_key
@@ -289,6 +298,8 @@ class SerpApiFlightsProvider:
         adults: int = 1,
         nonstop_only: bool = True,
         max_stops: int | None = None,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
         currency: str = "KRW",
     ) -> str:
         params = self.build_query_params(
@@ -299,6 +310,8 @@ class SerpApiFlightsProvider:
             adults=adults,
             nonstop_only=nonstop_only,
             max_stops=max_stops,
+            outbound_times=outbound_times,
+            return_times=return_times,
             currency=currency,
         )
         return make_cache_key("serpapi_google_flights_v1", params)
@@ -313,6 +326,8 @@ class SerpApiFlightsProvider:
         adults: int = 1,
         nonstop_only: bool = True,
         max_stops: int | None = None,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
     ) -> bool:
         key = self.cache_key_for(
             origin=origin,
@@ -322,6 +337,8 @@ class SerpApiFlightsProvider:
             adults=adults,
             nonstop_only=nonstop_only,
             max_stops=max_stops,
+            outbound_times=outbound_times,
+            return_times=return_times,
         )
         return self.cache.get(key) is not None
 
@@ -335,6 +352,8 @@ class SerpApiFlightsProvider:
         adults: int = 1,
         nonstop_only: bool = True,
         max_stops: int | None = None,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
         arrival_id: str | None = None,
         jpy_to_krw_rate: float = 9.35,
         force_refresh: bool = False,
@@ -407,6 +426,8 @@ class SerpApiFlightsProvider:
             adults=adults,
             nonstop_only=nonstop_only,
             max_stops=max_stops,
+            outbound_times=outbound_times,
+            return_times=return_times,
         )
         cached_payload = None if force_refresh else self.cache.get(cache_key)
         from_cache = cached_payload is not None
@@ -424,6 +445,8 @@ class SerpApiFlightsProvider:
                     adults=adults,
                     nonstop_only=nonstop_only,
                     max_stops=max_stops,
+                    outbound_times=outbound_times,
+                    return_times=return_times,
                 )
                 resp = await client.get(SERPAPI_ENDPOINT, params=params)
                 resp.raise_for_status()
@@ -461,6 +484,211 @@ class SerpApiFlightsProvider:
             max_offers=max_offers,
         )
         return res, made_live_call
+
+    def build_oneway_query_params(
+        self,
+        *,
+        origin: str,
+        arrival_id: str,
+        flight_date: date,
+        adults: int = 1,
+        nonstop_only: bool = True,
+        max_stops: int | None = None,
+        outbound_times: str | None = None,
+        currency: str = "KRW",
+    ) -> dict[str, Any]:
+        """Build SerpApi `google_flights` one-way (`type=2`) query parameters."""
+        params: dict[str, Any] = {
+            "engine": "google_flights",
+            "departure_id": normalize_origin_code(origin),
+            "arrival_id": normalize_origin_code(arrival_id),
+            "outbound_date": flight_date.isoformat(),
+            "type": 2,  # One way
+            "adults": adults,
+            "currency": currency,
+            "hl": "ko",
+            "gl": "kr",
+        }
+        if max_stops is not None:
+            if max_stops == 0:
+                params["stops"] = 1
+            elif max_stops == 1:
+                params["stops"] = 2
+            elif max_stops == 2:
+                params["stops"] = 3
+        elif nonstop_only:
+            params["stops"] = 1
+
+        if outbound_times and outbound_times.strip():
+            params["outbound_times"] = outbound_times.strip()
+
+        api_key = self.settings.get_serpapi_key()
+        if api_key:
+            params["api_key"] = api_key
+        return params
+
+    def oneway_cache_key_for(
+        self,
+        *,
+        origin: str,
+        arrival_id: str,
+        flight_date: date,
+        adults: int = 1,
+        nonstop_only: bool = True,
+        max_stops: int | None = None,
+        outbound_times: str | None = None,
+        currency: str = "KRW",
+    ) -> str:
+        params = self.build_oneway_query_params(
+            origin=origin,
+            arrival_id=arrival_id,
+            flight_date=flight_date,
+            adults=adults,
+            nonstop_only=nonstop_only,
+            max_stops=max_stops,
+            outbound_times=outbound_times,
+            currency=currency,
+        )
+        return make_cache_key("serpapi_google_flights_oneway_v1", params)
+
+    def has_cached_oneway(
+        self,
+        *,
+        origin: str,
+        arrival_id: str,
+        flight_date: date,
+        adults: int = 1,
+        nonstop_only: bool = True,
+        max_stops: int | None = None,
+        outbound_times: str | None = None,
+    ) -> bool:
+        key = self.oneway_cache_key_for(
+            origin=origin,
+            arrival_id=arrival_id,
+            flight_date=flight_date,
+            adults=adults,
+            nonstop_only=nonstop_only,
+            max_stops=max_stops,
+            outbound_times=outbound_times,
+        )
+        return self.cache.get(key) is not None
+
+    async def search_oneway_day(
+        self,
+        *,
+        direction: str,
+        origin: str,
+        arrival_id: str,
+        flight_date: date,
+        adults: int = 1,
+        nonstop_only: bool = True,
+        max_stops: int | None = None,
+        outbound_times: str | None = None,
+        jpy_to_krw_rate: float = 9.35,
+        force_refresh: bool = False,
+        mock: bool = False,
+        max_offers: int = 5,
+    ) -> tuple[FlightMatrixDaySnapshot, bool]:
+        """Search one-way flights for a single date & direction.
+
+        Returns `(FlightMatrixDaySnapshot, made_live_api_call)`.
+        """
+        norm_origin = normalize_origin_code(origin)
+        norm_dest = normalize_origin_code(arrival_id)
+
+        if mock:
+            payload = _build_mock_oneway_flights_payload(
+                origin=norm_origin,
+                destination=norm_dest,
+                flight_date=flight_date,
+                direction=direction,
+                outbound_times=outbound_times,
+            )
+            snap = parse_oneway_flights_payload(
+                payload,
+                direction=direction,
+                origin=norm_origin,
+                destination=norm_dest,
+                flight_date=flight_date,
+                time_window=outbound_times,
+                jpy_to_krw_rate=jpy_to_krw_rate,
+                from_cache=False,
+                max_offers=max_offers,
+            )
+            return snap, False
+
+        if not self.settings.has_serpapi_key:
+            return (
+                FlightMatrixDaySnapshot(
+                    flight_date=flight_date,
+                    direction=direction,
+                    origin=norm_origin,
+                    destination=norm_dest,
+                    time_window=outbound_times,
+                    status="skipped",
+                    error_message="SERPAPI_API_KEY 미설정",
+                ),
+                False,
+            )
+
+        cache_key = self.oneway_cache_key_for(
+            origin=norm_origin,
+            arrival_id=norm_dest,
+            flight_date=flight_date,
+            adults=adults,
+            nonstop_only=nonstop_only,
+            max_stops=max_stops,
+            outbound_times=outbound_times,
+        )
+        cached_payload = None if force_refresh else self.cache.get(cache_key)
+        from_cache = cached_payload is not None
+        made_live_call = False
+
+        if cached_payload is None:
+            owns_client = self._client is None
+            client = self._client or httpx.AsyncClient(timeout=25.0)
+            try:
+                params = self.build_oneway_query_params(
+                    origin=norm_origin,
+                    arrival_id=norm_dest,
+                    flight_date=flight_date,
+                    adults=adults,
+                    nonstop_only=nonstop_only,
+                    max_stops=max_stops,
+                    outbound_times=outbound_times,
+                )
+                resp = await client.get(SERPAPI_ENDPOINT, params=params)
+                resp.raise_for_status()
+                cached_payload = resp.json()
+                made_live_call = True
+                if isinstance(cached_payload, dict) and cached_payload.get("error"):
+                    err_msg = str(cached_payload["error"])
+                    if "haven't returned any results" in err_msg.lower():
+                        cached_payload = {"best_flights": [], "other_flights": []}
+                    else:
+                        raise RuntimeError(f"SerpApi Google Flights error: {err_msg}")
+                self.cache.set(
+                    cache_key,
+                    "serpapi_google_flights_oneway_v1",
+                    cached_payload,
+                    ttl_seconds=self.settings.cache_ttl_seconds,
+                )
+            finally:
+                if owns_client:
+                    await client.aclose()
+
+        snap = parse_oneway_flights_payload(
+            cached_payload if isinstance(cached_payload, dict) else {},
+            direction=direction,
+            origin=norm_origin,
+            destination=norm_dest,
+            flight_date=flight_date,
+            time_window=outbound_times,
+            jpy_to_krw_rate=jpy_to_krw_rate,
+            from_cache=from_cache,
+            max_offers=max_offers,
+        )
+        return snap, made_live_call
 
 
 def parse_google_flights_payload(
@@ -732,3 +960,193 @@ def _build_mock_google_flights_payload(
             "typical_price_range": [250000, 390000],
         },
     }
+
+
+def _extract_hhmm(time_str: str) -> str:
+    """Normalize `'YYYY-MM-DD HH:MM'` -> `'HH:MM'` for compact storage."""
+    s = (time_str or "").strip()
+    if " " in s:
+        return s.split(" ", 1)[1][:5]
+    return s[:5]
+
+
+def _parse_dep_hour(time_str: str) -> int | None:
+    hhmm = _extract_hhmm(time_str)
+    if ":" not in hhmm:
+        return None
+    try:
+        return int(hhmm.split(":", 1)[0])
+    except ValueError:
+        return None
+
+
+def _matches_time_window(time_str: str, time_window: str | None) -> bool:
+    """Check whether a departure time string falls inside SerpApi `'start,end'` hour bounds."""
+    if not time_window or not time_window.strip():
+        return True
+    parts = [p.strip() for p in time_window.split(",") if p.strip()]
+    if len(parts) < 2:
+        return True
+    try:
+        start_h, end_h = int(parts[0]), int(parts[1])
+    except ValueError:
+        return True
+    dep_h = _parse_dep_hour(time_str)
+    if dep_h is None:
+        return True
+    return start_h <= dep_h <= end_h
+
+
+def parse_oneway_flights_payload(
+    payload: dict[str, Any],
+    *,
+    direction: str,
+    origin: str,
+    destination: str,
+    flight_date: date,
+    time_window: str | None = None,
+    jpy_to_krw_rate: float = 9.35,
+    from_cache: bool = False,
+    max_offers: int = 5,
+) -> FlightMatrixDaySnapshot:
+    """Parse SerpApi `google_flights` one-way (`type=2`) payload into compact day snapshot."""
+    raw_groups: list[dict[str, Any]] = []
+    for bucket in ("best_flights", "other_flights"):
+        items = payload.get(bucket) or []
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict):
+                    raw_groups.append(entry)
+
+    legs_out: list[CompactOneWayLeg] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for entry in raw_groups:
+        price_raw = entry.get("price")
+        if price_raw is None:
+            continue
+        try:
+            price_krw = int(round(float(price_raw)))
+        except (TypeError, ValueError):
+            continue
+        if price_krw <= 0:
+            continue
+
+        raw_legs = entry.get("flights") or []
+        if not isinstance(raw_legs, list) or not raw_legs:
+            continue
+        first_leg = raw_legs[0] if isinstance(raw_legs[0], dict) else {}
+        last_leg = raw_legs[-1] if isinstance(raw_legs[-1], dict) else first_leg
+        dep_info = first_leg.get("departure_airport") or {}
+        arr_info = last_leg.get("arrival_airport") or {}
+
+        dep_time_raw = str(dep_info.get("time") or "")
+        arr_time_raw = str(arr_info.get("time") or "")
+        if not _matches_time_window(dep_time_raw, time_window):
+            continue
+
+        airline = str(first_leg.get("airline") or "Unknown")
+        flight_no = str(first_leg.get("flight_number") or "") or None
+        dep_ap = str(dep_info.get("id") or origin.split(",")[0])
+        arr_ap = str(arr_info.get("id") or destination.split(",")[0])
+        dep_hhmm = _extract_hhmm(dep_time_raw)
+        arr_hhmm = _extract_hhmm(arr_time_raw)
+        dedup_key = (flight_no or airline, dep_hhmm, price_krw)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        stops = max(0, len(raw_legs) - 1)
+        dur = entry.get("total_duration")
+        dur_int = int(dur) if isinstance(dur, (int, float)) else None
+        price_jpy = int(round(price_krw / jpy_to_krw_rate)) if jpy_to_krw_rate > 0 else 0
+
+        legs_out.append(
+            CompactOneWayLeg(
+                flight_date=flight_date,
+                airline=airline,
+                flight_number=flight_no,
+                dep_airport=dep_ap,
+                arr_airport=arr_ap,
+                dep_time=dep_hhmm,
+                arr_time=arr_hhmm,
+                duration_min=dur_int,
+                stops=stops,
+                price_krw=price_krw,
+                price_jpy=price_jpy,
+            )
+        )
+
+    legs_out.sort(key=lambda o: (o.price_krw, o.stops, o.duration_min or 9999))
+    trimmed = legs_out[: max(1, max_offers)]
+    lowest = trimmed[0].price_krw if trimmed else None
+    status = "cached" if from_cache else ("ok" if trimmed else "empty")
+
+    return FlightMatrixDaySnapshot(
+        flight_date=flight_date,
+        direction=direction,
+        origin=origin,
+        destination=destination,
+        time_window=time_window,
+        status=status,
+        lowest_price_krw=lowest,
+        offers=trimmed,
+    )
+
+
+def _build_mock_oneway_flights_payload(
+    *,
+    origin: str,
+    destination: str,
+    flight_date: date,
+    direction: str,
+    outbound_times: str | None = None,
+) -> dict[str, Any]:
+    """Deterministic mock one-way Google Flights payload for unit tests."""
+    p_orig = origin.split(",")[0]
+    p_dest = destination.split(",")[0]
+    base = 175000 if direction == "outbound" else 185000
+    if flight_date.weekday() in (4, 5, 6):
+        base += 28000
+    base += (flight_date.day % 4) * 7000
+
+    # Include both morning & afternoon flights so client-side time-window filtering is testable
+    if direction == "outbound":
+        candidates = [
+            ("Air Seoul", "RS 247", "08:10", "10:25", 135, base),
+            ("Jeju Air", "7C 1187", "08:35", "11:05", 150, base + 12000),
+            ("Air Premia", "YP 731", "08:45", "11:20", 155, base + 19000),
+            ("T'way Air", "TW 215", "15:30", "17:55", 145, base - 15000),
+        ]
+    else:
+        candidates = [
+            ("Air Seoul", "RS 248", "08:50", "11:25", 155, base - 20000),
+            ("Jeju Air", "7C 1188", "13:15", "15:55", 160, base),
+            ("Air Seoul", "RS 260", "14:40", "17:15", 155, base + 9000),
+            ("Air Premia", "YP 732", "16:10", "18:50", 160, base + 18000),
+        ]
+
+    best = []
+    for airline, fno, dep_t, arr_t, dur, price in candidates:
+        best.append(
+            {
+                "flights": [
+                    {
+                        "departure_airport": {
+                            "id": p_orig,
+                            "time": f"{flight_date.isoformat()} {dep_t}",
+                        },
+                        "arrival_airport": {
+                            "id": p_dest,
+                            "time": f"{flight_date.isoformat()} {arr_t}",
+                        },
+                        "duration": dur,
+                        "airline": airline,
+                        "flight_number": fno,
+                    }
+                ],
+                "total_duration": dur,
+                "price": price,
+                "type": "One way",
+            }
+        )
+    return {"best_flights": best, "other_flights": []}

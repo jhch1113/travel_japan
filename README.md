@@ -116,7 +116,9 @@ uv run pytest -q
 | `recommend_cheapest_dates` | 일본 공휴일 달력 + (설정 시) 라쿠텐 시세 기반 슬라이딩 윈도우 최저가 날짜 추천 |
 | `get_filtered_deeplinks` | 5개 숙소 플랫폼 조건 필터 반영 검색 딥링크 무료 생성 |
 | `get_price_history` | SQLite 누적 가격 히스토리 및 직전 조회 대비 가격 하락 내역 조회 |
-| `search_flights` | `Google Flights`(SerpApi) 날짜 구간별 왕복 최저가 + 4대 항공권 플랫폼 딥링크 (`dry_run=True` 기본) |
+| `search_flights` | `Google Flights`(SerpApi) 날짜 구간별 왕복 최저가 + 4대 항공권 플랫폼 딥링크 (`outbound_times`/`return_times`, `dry_run=True` 기본) |
+| `build_flight_matrix` | 출발·귀국 편도(`type=2`)를 분리 조회해 지정 시간대만 경량 JSON으로 저장하고 모든 N박 조합과 가격 변동(diff)을 계산 (`O(M+N)` 호출, `dry_run=True` 기본) |
+| `query_flight_matrix` | **[API 0회 · 초저토큰]** 저장된 편도 매트릭스 JSON에서 박수·예산·항공사·제외날짜로 왕복 조합 즉시 조회 |
 | `compare_trip_windows` | 날짜 범위 내 모든 N박 구간의 **[왕복 항공권 + N박 숙소 = 합산 총 여행경비]** 비교·정렬 (`dry_run=True` 기본) |
 | `inspect_airbnb_listings` | (`local_personal`) 에어비앤비 상위 후보 상세 페이지를 Chrome으로 열어 전용욕실·역 도보·호스트·후기·총액 추출 |
 | `verify_top_candidates_logged_in` | (`local_personal`) 상위 N개 OTA 후보를 내 로그인 Chrome 세션으로 열어 회원 할인가 재확인 |
@@ -132,8 +134,12 @@ uv run stayfinder search --preset presets/tokyo_2027_jan.yaml --dry-run
 # 2. 날짜 구간별 [항공권 + 숙소] 합산 총액 비교 (먼저 --dry-run 확인)
 uv run stayfinder trip --city tokyo --origin ICN --start-date 2027-01-04 --end-date 2027-01-12 -n 6 --max-per-night-krw 60000 --dry-run
 
-# 3. 날짜 구간별 왕복 항공권 최저가 + 4대 항공권 딥링크
-uv run stayfinder flights --city tokyo --origin ICN --start-date 2027-01-04 --end-date 2027-01-12 -n 6 --dry-run
+# 3. 날짜 구간별 왕복 항공권 최저가 + 4대 항공권 딥링크 (시간대 필터 지원)
+uv run stayfinder flights --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 -n 5 --outbound-times 5,11 --return-times 12,23 --dry-run
+
+# 3-1. [최적화] 편도 분리 항공권 매트릭스 JSON 저장(O(M+N)) & API 0회 로컬 조합 조회
+uv run stayfinder flight-matrix --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 --min-nights 5 --outbound-times 5,11 --return-times 12,23 --dry-run
+uv run stayfinder flight-query --min-nights 6 --max-total-krw 450000
 
 # 4. 유료 API 호출 없이 5대 숙소 플랫폼 딥링크만 생성
 uv run stayfinder deeplinks --city tokyo --checkin 2027-01-04 --nights 6 --adults 1

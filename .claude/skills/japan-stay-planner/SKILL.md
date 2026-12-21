@@ -17,7 +17,7 @@ Combine deterministic structured search from `japan-stayfinder` (SerpApi Google 
 ## Default Policy & Safety Rules
 
 1. **Accommodation types (Default)**: Exclude **dormitories, capsules, hostels, and guesthouses** (`exclude_guesthouses=True`, `private_room_only=True`, `private_bathroom_only=True`), and **allow all other residential accommodation types** (hotels, business hotels, mansions, apartment hotels, residences, studios, Airbnb entire homes). Only change this if the user explicitly asks to include guesthouses or restrict to a single type.
-2. **Dry-run before paid API calls**: Always run `search_stays(..., dry_run=True)`, `search_flights(..., dry_run=True)`, `compare_trip_windows(..., dry_run=True)`, or CLI `--dry-run` before invoking live SerpApi calls. If planned SerpApi calls > 0, show expected calls & cache hits and confirm with the user first.
+2. **Dry-run before paid API calls**: Always run `search_stays(..., dry_run=True)`, `search_flights(..., dry_run=True)`, `build_flight_matrix(..., dry_run=True)`, `compare_trip_windows(..., dry_run=True)`, or CLI `--dry-run` before invoking live SerpApi calls. If planned SerpApi calls > 0, show expected calls & cache hits and confirm with the user first.
 3. **Never expose secrets**: Never print `.env` contents, API keys, cookies, or session tokens.
 4. **Never bypass anti-bot/CAPTCHA gates**: If `paused_challenge` occurs in `local_personal` mode, pause immediately and let the user handle it in Chrome or skip that platform.
 
@@ -40,7 +40,7 @@ Translate the user's natural-language preferences directly into `search_stays` /
 - Run `search_stays` (with `detail_top_n=3` if approved, so top candidates are decomposed into Booking.com / Agoda / Hotels.com / Rakuten offers via `property_token`).
 - Always call `get_filtered_deeplinks` for the top date window(s) to provide 5-platform pre-filtered search URLs.
 - In `local_personal` mode, Airbnb entire-home/mansion listings, Airbnb detail inspection (`inspect_airbnb_listings` for top 2–5 room IDs to verify private/shared bathroom, station walk text, host/superhost, and review highlights), and Top-N logged-in member verification (`verify_top_candidates_logged_in`, supporting JPY & KRW pages) run using the user's saved Chrome profiles (check readiness via `.venv/bin/stayfinder auth status`).
-- For flight prices or combined **Flight + Stay** date-window optimization, use `search_flights` (Google Flights via SerpApi + Naver/Skyscanner/Trip.com/Google Flights deeplinks) and `compare_trip_windows` (always `dry_run=True` first).
+- For flight prices or combined **Flight + Stay** date-window optimization, use `search_flights` (with `outbound_times` / `return_times` when time windows are requested) and `compare_trip_windows` (always `dry_run=True` first). When exploring multiple nights within a date range (e.g., `01-03~01-11`, `min_nights=5`), prefer **`build_flight_matrix`** (one-way `type=2` split cache in `O(M+N)` calls + price-change diff JSON) followed by zero-call **`query_flight_matrix`** for instant local filtering by nights/budget/airlines.
 - Check `get_price_history` (or `.venv/bin/stayfinder history`) to highlight any price drops compared to prior runs.
 
 ### Step 4: Web Search Cross-Verification (`search_web` / `WebSearch`)

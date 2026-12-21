@@ -74,6 +74,8 @@ class TripPlannerService:
         adults: int = 1,
         nonstop_only: bool = True,
         max_stops: int | None = None,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
         max_price_krw: int | None = None,
         use_live_fx: bool = True,
         dry_run: bool = False,
@@ -109,6 +111,8 @@ class TripPlannerService:
                 adults=adults,
                 nonstop_only=nonstop_only,
                 max_stops=max_stops,
+                outbound_times=outbound_times,
+                return_times=return_times,
             ):
                 cache_hits += 1
             else:
@@ -169,6 +173,8 @@ class TripPlannerService:
                     adults=adults,
                     nonstop_only=nonstop_only,
                     max_stops=max_stops,
+                    outbound_times=outbound_times,
+                    return_times=return_times,
                     arrival_id=eff_arrival,
                     jpy_to_krw_rate=fx_rate,
                     force_refresh=force_refresh,
@@ -224,6 +230,8 @@ class TripPlannerService:
         adults: int = 1,
         nonstop_only: bool = True,
         max_stops: int | None = None,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
         max_flight_price_krw: int | None = None,
         min_rating: float | None = 7.0,
         max_stay_per_night_krw: int | None = None,
@@ -293,6 +301,8 @@ class TripPlannerService:
                 adults=adults,
                 nonstop_only=nonstop_only,
                 max_stops=max_stops,
+                outbound_times=outbound_times,
+                return_times=return_times,
             ):
                 flight_cache_hits += 1
             else:
@@ -381,6 +391,8 @@ class TripPlannerService:
                     adults=adults,
                     nonstop_only=nonstop_only,
                     max_stops=max_stops,
+                    outbound_times=outbound_times,
+                    return_times=return_times,
                     arrival_id=eff_arrival,
                     jpy_to_krw_rate=fx_rate,
                     force_refresh=force_refresh,

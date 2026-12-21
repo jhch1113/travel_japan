@@ -29,6 +29,7 @@ from core.models.result import SearchReport, WindowQuote
 from core.pipeline.exporter import export_report
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
 from core.providers.airbnb_browser import AirbnbBrowserProvider
+from core.services.flight_matrix_service import FlightMatrixService
 from core.services.trip_service import TripPlannerService
 from interfaces.web_api_stub import create_configured_service
 
@@ -755,6 +756,8 @@ def flights_cmd(
     nights: Annotated[int, typer.Option("--nights", "-n", help="숙박 박수")] = 6,
     adults: Annotated[int, typer.Option("--adults", help="성인 인원")] = 1,
     nonstop: Annotated[bool, typer.Option("--nonstop/--include-stops", help="직항만 조회 여부")] = True,
+    outbound_times: Annotated[Optional[str], typer.Option("--outbound-times", help="출발 시간대 필터 (예: 5,11 = 05~11시 출발)")] = None,
+    return_times: Annotated[Optional[str], typer.Option("--return-times", help="귀국 출발 시간대 필터 (예: 12,23 = 12~23시 출발)")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="API 호출 없이 예상 쿼터와 딥링크만 확인")] = False,
     mock: Annotated[bool, typer.Option("--mock", help="Mock 항공권 데이터로 검증")] = False,
     force_refresh: Annotated[bool, typer.Option("--force-refresh", help="캐시 무시")] = False,
@@ -773,6 +776,8 @@ def flights_cmd(
             nights=nights,
             adults=adults,
             nonstop_only=nonstop,
+            outbound_times=outbound_times,
+            return_times=return_times,
             dry_run=dry_run,
             force_refresh=force_refresh,
             mock=mock,
@@ -821,6 +826,8 @@ def trip_cmd(
     nights: Annotated[int, typer.Option("--nights", "-n", help="숙박 박수")] = 6,
     adults: Annotated[int, typer.Option("--adults", help="성인 인원")] = 1,
     nonstop: Annotated[bool, typer.Option("--nonstop/--include-stops", help="직항만 조회")] = True,
+    outbound_times: Annotated[Optional[str], typer.Option("--outbound-times", help="출발 시간대 필터 (예: 5,11)")] = None,
+    return_times: Annotated[Optional[str], typer.Option("--return-times", help="귀국 출발 시간대 필터 (예: 12,23)")] = None,
     min_rating: Annotated[Optional[float], typer.Option("--min-rating", help="숙소 최소 평점(10점 기준)")] = 7.0,
     max_per_night_krw: Annotated[Optional[int], typer.Option("--max-per-night-krw", help="숙소 1박 최대 KRW")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="API 호출 없이 예상 쿼터만 확인")] = False,
@@ -843,6 +850,8 @@ def trip_cmd(
             nights=nights,
             adults=adults,
             nonstop_only=nonstop,
+            outbound_times=outbound_times,
+            return_times=return_times,
             min_rating=min_rating,
             max_stay_per_night_krw=max_per_night_krw,
             dry_run=dry_run,
@@ -894,6 +903,147 @@ def trip_cmd(
     console.print(table)
     for note in report.notes:
         console.print(f"[dim]• {escape(note)}[/]")
+
+
+@app.command("flight-matrix")
+def flight_matrix_cmd(
+    city: Annotated[str, typer.Option("--city", help="도착 도시 (tokyo, osaka 등)")] = "tokyo",
+    origin: Annotated[str, typer.Option("--origin", help="출발 공항 IATA (예: ICN,GMP)")] = "ICN,GMP",
+    arrival_id: Annotated[Optional[str], typer.Option("--arrival-id", help="도착 공항 직접 지정")] = None,
+    start_date: Annotated[str, typer.Option("--start-date", help="탐색 시작일 YYYY-MM-DD")] = "2027-01-03",
+    end_date: Annotated[str, typer.Option("--end-date", help="탐색 종료일 YYYY-MM-DD")] = "2027-01-11",
+    min_nights: Annotated[int, typer.Option("--min-nights", help="최소 숙박 박수")] = 5,
+    max_nights: Annotated[Optional[int], typer.Option("--max-nights", help="최대 숙박 박수")] = None,
+    adults: Annotated[int, typer.Option("--adults", help="성인 인원")] = 1,
+    nonstop: Annotated[bool, typer.Option("--nonstop/--include-stops", help="직항만 조회")] = True,
+    outbound_times: Annotated[Optional[str], typer.Option("--outbound-times", help="출발 시간대 필터 (예: 5,11)")] = "5,11",
+    return_times: Annotated[Optional[str], typer.Option("--return-times", help="귀국 출발 시간대 필터 (예: 12,23)")] = "12,23",
+    max_offers_per_day: Annotated[int, typer.Option("--max-offers-per-day", help="날짜별 저장할 최저가 편수")] = 5,
+    top_k: Annotated[int, typer.Option("--top-k", help="출력할 상위 조합 수")] = 10,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="API 호출 없이 예상 편도 호출 수만 확인")] = False,
+    force_refresh: Annotated[bool, typer.Option("--force-refresh", help="캐시 무시 후 가격 변동 갱신")] = False,
+    mock: Annotated[bool, typer.Option("--mock", help="Mock 편도 데이터로 검증")] = False,
+) -> None:
+    """출발/귀국 편도(type=2)를 분리 조회해 JSON으로 저장하고 모든 N박 왕복 조합과 가격 변동을 계산합니다."""
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+    svc = FlightMatrixService(settings, cache)
+    snap = asyncio.run(
+        svc.build_matrix(
+            city=city,
+            origin=origin,
+            arrival_id=arrival_id,
+            range_start=date.fromisoformat(start_date),
+            range_end=date.fromisoformat(end_date),
+            min_nights=min_nights,
+            max_nights=max_nights,
+            adults=adults,
+            nonstop_only=nonstop,
+            outbound_times=outbound_times,
+            return_times=return_times,
+            max_offers_per_day=max_offers_per_day,
+            dry_run=dry_run,
+            force_refresh=force_refresh,
+            mock=mock,
+        )
+    )
+    console.print(
+        Panel.fit(
+            f"편도 항공권 매트릭스: {snap.origin} ↔ {snap.destination} ({snap.range_start} ~ {snap.range_end}, 최소 {snap.min_nights}박)\n"
+            f"시간대: 출발 {snap.outbound_times or '전체'} / 귀국 {snap.return_times or '전체'} | "
+            f"SerpApi 예정 {snap.serpapi_calls_planned}회 / 캐시 {snap.serpapi_cache_hits}회 / 실행 {snap.serpapi_calls_made}회\n"
+            f"JSON: {snap.json_path or '(dry_run 미저장)'}"
+        )
+    )
+    if not dry_run:
+        day_table = Table(title="날짜별 편도 최저가 (저장된 JSON)")
+        day_table.add_column("구분", style="cyan")
+        day_table.add_column("날짜")
+        day_table.add_column("최저가 (KRW)", justify="right", style="green")
+        day_table.add_column("직전 대비", justify="right")
+        day_table.add_column("최저가 편명 / 시각")
+        for label, bucket in [("출발", snap.outbound_days), ("귀국", snap.return_days)]:
+            for iso, day in sorted(bucket.items()):
+                p_str = f"₩{day.lowest_price_krw:,}" if day.lowest_price_krw else "-"
+                d_str = (
+                    f"{day.price_delta_krw:+,}"
+                    if day.price_delta_krw
+                    else ("변동없음" if day.previous_lowest_krw else "-")
+                )
+                top_str = (
+                    f"{day.offers[0].airline} {day.offers[0].flight_number or ''} "
+                    f"({day.offers[0].dep_airport} {day.offers[0].dep_time}→{day.offers[0].arr_airport} {day.offers[0].arr_time})"
+                    if day.offers
+                    else day.status
+                )
+                day_table.add_row(label, iso, p_str, d_str, escape(top_str))
+        console.print(day_table)
+
+        pairs = svc.query_combinations(snap, top_k=top_k)
+        combo_table = Table(title=f"로컬 조합 상위 {len(pairs)}개 (API 추가 호출 0회)")
+        combo_table.add_column("일정 (박수)", style="cyan")
+        combo_table.add_column("합산 왕복가", justify="right", style="bold green")
+        combo_table.add_column("가는 편")
+        combo_table.add_column("오는 편")
+        combo_table.add_column("동일항공사")
+        for p in pairs:
+            o, r = p.outbound, p.inbound
+            combo_table.add_row(
+                f"{p.outbound_date} ~ {p.return_date}\n({p.nights}박)",
+                f"₩{p.total_price_krw:,}",
+                escape(f"{o.airline} {o.flight_number or ''}\n{o.dep_airport} {o.dep_time}→{o.arr_airport} {o.arr_time} (₩{o.price_krw:,})"),
+                escape(f"{r.airline} {r.flight_number or ''}\n{r.dep_airport} {r.dep_time}→{r.arr_airport} {r.arr_time} (₩{r.price_krw:,})"),
+                "동일" if p.same_airline else "교차",
+            )
+        console.print(combo_table)
+
+    for note in snap.notes:
+        console.print(f"[dim]• {escape(note)}[/]")
+
+
+@app.command("flight-query")
+def flight_query_cmd(
+    matrix_id: Annotated[Optional[str], typer.Option("--matrix-id", help="조회할 매트릭스 ID (생략 시 최신)")] = None,
+    min_nights: Annotated[Optional[int], typer.Option("--min-nights", help="최소 박수 필터")] = None,
+    max_nights: Annotated[Optional[int], typer.Option("--max-nights", help="최대 박수 필터")] = None,
+    max_total_krw: Annotated[Optional[int], typer.Option("--max-total-krw", help="왕복 합산 상한 KRW")] = None,
+    same_airline: Annotated[bool, typer.Option("--same-airline", help="동일 항공사 조합만")] = False,
+    top_k: Annotated[int, typer.Option("--top-k", help="출력 건수")] = 10,
+) -> None:
+    """[API 호출 0회] 로컬에 저장된 편도 항공권 매트릭스 JSON에서 조건별 왕복 조합을 즉시 조회합니다."""
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+    svc = FlightMatrixService(settings, cache)
+    if not matrix_id:
+        saved = svc.list_matrices()
+        if not saved:
+            console.print("[yellow]저장된 매트릭스가 없습니다. 먼저 `stayfinder flight-matrix`를 실행하세요.[/]")
+            raise typer.Exit(code=1)
+        matrix_id = str(saved[0]["matrix_id"])
+
+    snap = svc.load_matrix(matrix_id)
+    pairs = svc.query_combinations(
+        snap,
+        min_nights=min_nights,
+        max_nights=max_nights,
+        max_total_krw=max_total_krw,
+        same_airline_only=same_airline,
+        top_k=top_k,
+    )
+    combo_table = Table(title=f"로컬 항공 매트릭스 조회 ({snap.matrix_id} | API 0회)")
+    combo_table.add_column("일정 (박수)", style="cyan")
+    combo_table.add_column("합산 왕복가", justify="right", style="bold green")
+    combo_table.add_column("가는 편")
+    combo_table.add_column("오는 편")
+    for p in pairs:
+        o, r = p.outbound, p.inbound
+        combo_table.add_row(
+            f"{p.outbound_date} ~ {p.return_date} ({p.nights}박)",
+            f"₩{p.total_price_krw:,}",
+            escape(f"{o.airline} {o.flight_number or ''} {o.dep_airport} {o.dep_time}→{o.arr_airport} {o.arr_time} (₩{o.price_krw:,})"),
+            escape(f"{r.airline} {r.flight_number or ''} {r.dep_airport} {r.dep_time}→{r.arr_airport} {r.arr_time} (₩{r.price_krw:,})"),
+        )
+    console.print(combo_table)
 
 
 if __name__ == "__main__":
