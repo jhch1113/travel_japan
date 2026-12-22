@@ -387,7 +387,7 @@ def test_cli_narrow_terminal_no_date_or_url_truncation_and_bracket_escape() -> N
     joined_urls = "".join(url_chunks)
     assert "roomfacility%3D38" in joined_urls
     assert "min_bathrooms=1" in joined_urls
-    assert "f_sort=hotel_kin_low" in joined_urls
+    assert "sortKey=price_low_to_high" in joined_urls
     assert "…" not in joined_urls
 
     # 2. 80-col windows must display full check-in and check-out dates (never "2027-01-…")

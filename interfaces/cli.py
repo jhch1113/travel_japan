@@ -1109,5 +1109,89 @@ def flight_query_cmd(
     console.print(combo_table)
 
 
+@app.command("rakuten-global")
+def rakuten_global_cmd(
+    city: Annotated[str, typer.Option("--city", help="도시 (tokyo, osaka, kyoto, fukuoka, sapporo 등)")] = "tokyo",
+    checkin: Annotated[str, typer.Option("--checkin", help="체크인 YYYY-MM-DD")] = "2027-01-03",
+    checkout: Annotated[str, typer.Option("--checkout", help="체크아웃 YYYY-MM-DD")] = "2027-01-08",
+    adults: Annotated[int, typer.Option("--adults", help="성인 인원")] = 1,
+    min_rating: Annotated[Optional[float], typer.Option("--min-rating", help="최소 평점(10점 기준)")] = 7.0,
+    max_per_night_krw: Annotated[Optional[int], typer.Option("--max-per-night-krw", help="1박 최대 KRW")] = 60000,
+    max_pages: Annotated[int, typer.Option("--max-pages", help="탐색할 최대 페이지 수 (1~5)")] = 3,
+    confirmed_only: Annotated[bool, typer.Option("--confirmed-only/--include-unknown", help="욕실 및 화장실 있음 확정만")] = False,
+    force_refresh: Annotated[bool, typer.Option("--force-refresh", help="캐시 무시 후 재조회")] = False,
+) -> None:
+    """[local_personal · SerpApi 0회] 글로벌 라쿠텐 트래블(travel.rakuten.com/kor/ko-kr/)에서 숙소를 검색합니다."""
+    from core.providers.rakuten_global_browser import RakutenGlobalBrowserProvider
+
+    ci = date.fromisoformat(checkin)
+    co = date.fromisoformat(checkout)
+    nights = (co - ci).days
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+
+    async def _run():
+        fx, _ = await fetch_live_jpy_to_krw_rate(cache, fallback_rate=settings.jpy_to_krw_rate)
+        q = SearchQuery(
+            date_window=DateWindowSpec(range_start=ci, range_end=co, nights=nights),
+            location=LocationFilter(city=city.lower()),
+            room=RoomFilter(
+                adults=adults,
+                min_rating=min_rating,
+                max_per_night_krw=max_per_night_krw,
+                exclude_guesthouses=True,
+            ),
+            mode=ExecutionMode.LOCAL_PERSONAL,
+            jpy_to_krw_rate=fx,
+        )
+        stay = DateStay(checkin=ci, checkout=co, nights=nights)
+        prov = RakutenGlobalBrowserProvider(
+            settings, cache, allow_interactive_cli_prompt=True
+        )
+        return await prov.search(
+            q, stay, max_pages=max(1, min(max_pages, 5)), force_refresh=force_refresh
+        )
+
+    offers = asyncio.run(_run())
+    filtered = []
+    for off in offers:
+        if not off.is_private_room or off.bathroom_status.value == "shared_excluded":
+            continue
+        if confirmed_only and off.bathroom_status.value != "confirmed_private":
+            continue
+        if min_rating is not None and (off.rating is None or off.rating < min_rating):
+            continue
+        if max_per_night_krw is not None and off.price.per_night_krw > max_per_night_krw:
+            continue
+        filtered.append(off)
+    filtered.sort(key=lambda o: o.price.total_price_krw)
+
+    table = Table(
+        title=f"라쿠텐 트래블(글로벌) {city.upper()} {ci}~{co} ({nights}박) | 원본 {len(offers)} → 조건충족 {len(filtered)}건 (SerpApi 0회)"
+    )
+    table.add_column("숙소명 / 권역", style="bold")
+    table.add_column("총액 / 1박", justify="right", style="green")
+    table.add_column("평점", justify="center")
+    table.add_column("욕실 판정")
+    table.add_column("역 도보")
+    table.add_column("링크", overflow="fold")
+    for o in filtered[:20]:
+        st = (
+            f"{o.parsed_station_name} {o.parsed_station_walk_minutes}분"
+            if o.parsed_station_name and o.parsed_station_walk_minutes
+            else (o.station_walk_text or "-")
+        )
+        r_str = f"{o.rating:.1f} ({o.review_count or 0})" if o.rating else "-"
+        table.add_row(
+            escape(f"{o.raw_name}\n{o.area_name or ''}"),
+            f"₩{o.price.total_price_krw:,}\n(₩{o.price.per_night_krw:,}/박)",
+            r_str,
+            o.bathroom_status.value,
+            escape(st),
+            escape(o.deeplink_url),
+        )
+    console.print(table)
+
+
 if __name__ == "__main__":
     app()

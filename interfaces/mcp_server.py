@@ -28,6 +28,7 @@ from core.models.query import (
 from core.pipeline.exporter import render_markdown_report
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
 from core.providers.airbnb_browser import AirbnbBrowserProvider
+from core.providers.rakuten_global_browser import RakutenGlobalBrowserProvider
 from core.services.flight_matrix_service import FlightMatrixService
 from core.services.trip_service import TripPlannerService
 from interfaces.web_api_stub import create_configured_service
@@ -1044,6 +1045,104 @@ async def query_flight_matrix(
             "serpapi_calls_made": 0,
             "count": len(pairs),
             "combinations": [_compact_matrix_pair(p) for p in pairs],
+        }
+    )
+
+
+@mcp.tool()
+async def search_rakuten_global(
+    city: str = "tokyo",
+    checkin: str = "2027-01-03",
+    checkout: str = "2027-01-08",
+    adults: int = 1,
+    min_rating: float | None = 7.0,
+    max_per_night_krw: int | None = None,
+    max_pages: int = 3,
+    confirmed_private_only: bool = True,
+    exclude_guesthouses: bool = True,
+    use_live_fx: bool = True,
+    force_refresh: bool = False,
+    limit: int = 15,
+) -> dict[str, Any]:
+    """[local_personal 전용 · SerpApi 0회] 일본 개발자 API 지역락을 피해 한국에서 정상 접속되는 글로벌 라쿠텐 트래블(travel.rakuten.com/kor/ko-kr/)에서 총액(KRW)·전용욕실('욕실 및 화장실 있음')·역 도보·평점·쿠폰을 수집합니다. SQLite 6시간 캐시 지원."""
+    try:
+        ci = date.fromisoformat(checkin)
+        co = date.fromisoformat(checkout)
+    except ValueError as exc:
+        raise ValueError("checkin/checkout 날짜 형식이 올바르지 않습니다(YYYY-MM-DD).") from exc
+    if co <= ci:
+        raise ValueError("checkout은 checkin 이후 날짜여야 합니다.")
+    nights = (co - ci).days
+
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+    fx_rate = settings.jpy_to_krw_rate
+    if use_live_fx:
+        fx_rate, _ = await fetch_live_jpy_to_krw_rate(cache, fallback_rate=fx_rate)
+
+    q = SearchQuery(
+        date_window=DateWindowSpec(range_start=ci, range_end=co, nights=nights),
+        location=LocationFilter(city=city.lower()),
+        room=RoomFilter(
+            adults=adults,
+            min_rating=min_rating,
+            max_per_night_krw=max_per_night_krw,
+            exclude_guesthouses=exclude_guesthouses,
+        ),
+        mode=ExecutionMode.LOCAL_PERSONAL,
+        jpy_to_krw_rate=fx_rate,
+    )
+    stay = DateStay(checkin=ci, checkout=co, nights=nights)
+    provider = RakutenGlobalBrowserProvider(
+        settings, cache, allow_interactive_cli_prompt=False
+    )
+    offers = await provider.search(
+        q, stay, max_pages=max(1, min(max_pages, 5)), force_refresh=force_refresh
+    )
+
+    filtered = []
+    for off in offers:
+        if exclude_guesthouses and not off.is_private_room:
+            continue
+        if off.bathroom_status.value == "shared_excluded":
+            continue
+        if confirmed_private_only and off.bathroom_status.value != "confirmed_private":
+            continue
+        if min_rating is not None and (off.rating is None or off.rating < min_rating):
+            continue
+        if max_per_night_krw is not None and off.price.per_night_krw > max_per_night_krw:
+            continue
+        filtered.append(off)
+
+    filtered.sort(key=lambda o: o.price.total_price_krw)
+    shown = filtered[: max(1, min(limit, 30))]
+    return _strip_none(
+        {
+            "city": city.lower(),
+            "dates": f"{ci.isoformat()}~{co.isoformat()}",
+            "nights": nights,
+            "serpapi_calls_made": 0,
+            "raw_count": len(offers),
+            "filtered_count": len(filtered),
+            "stays": [
+                _strip_none(
+                    {
+                        "name": o.raw_name,
+                        "area": o.area_name,
+                        "total_krw": o.price.total_price_krw,
+                        "per_night_krw": o.price.per_night_krw,
+                        "total_jpy": o.price.total_price_jpy,
+                        "rating_10": o.rating,
+                        "reviews": o.review_count,
+                        "bath": o.bathroom_status.value,
+                        "station": o.parsed_station_name,
+                        "walk_min": o.parsed_station_walk_minutes,
+                        "from_cache": True if o.from_cache else None,
+                        "url": o.deeplink_url,
+                    }
+                )
+                for o in shown
+            ],
         }
     )
 

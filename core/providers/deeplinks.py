@@ -8,6 +8,40 @@ from core.models.query import CITY_DEFAULTS, DateStay, PlatformId, SearchQuery
 from core.models.result import PlatformDeeplink
 
 
+RAKUTEN_GLOBAL_CITY_PATHS: dict[str, str] = {
+    "tokyo": "cnt_japan/sub_tokyo",
+    "osaka": "cnt_japan/sub_osaka",
+    "kyoto": "cnt_japan/sub_kyoto",
+    "fukuoka": "cnt_japan/sub_fukuoka",
+    "sapporo": "cnt_japan/sub_hokkaido/cty_sapporo_city",
+    "okinawa": "cnt_japan/sub_okinawa",
+    "nagoya": "cnt_japan/sub_aichi",
+}
+
+
+def build_rakuten_global_search_url(
+    city: str,
+    checkin_yyyymmdd: str,
+    checkout_yyyymmdd: str,
+    *,
+    adults: int = 1,
+    rooms: int = 1,
+    sort_key: str = "price_low_to_high",
+    locale_path: str = "kor/ko-kr",
+) -> str:
+    """Build a working Korean/global Rakuten Travel search URL (accessible without JP API geo-lock)."""
+    city_key = city.strip().lower()
+    path_id = RAKUTEN_GLOBAL_CITY_PATHS.get(city_key, "cnt_japan/sub_tokyo")
+    params_dict = {
+        "startServiceDate": checkin_yyyymmdd,
+        "endServiceDate": checkout_yyyymmdd,
+        "numberOfAdults_1": str(adults),
+        "numberOfUnits": str(rooms),
+        "sortKey": sort_key,
+    }
+    return f"https://travel.rakuten.com/{locale_path}/hotel_list/{path_id}/?{urlencode(params_dict)}"
+
+
 AIRBNB_QUERY_NAMES: dict[str, str] = {
     "tokyo": "Tokyo--Japan",
     "osaka": "Osaka--Japan",
@@ -92,22 +126,15 @@ def build_platform_deeplink(
         summary = f"성인 {adults}명 1실 + 총액 최저가순 정렬(JPY)"
 
     else:  # PlatformId.RAKUTEN
-        params_dict = {
-            "f_nen1": f"{stay.checkin.year:04d}",
-            "f_tuki1": f"{stay.checkin.month:02d}",
-            "f_hi1": f"{stay.checkin.day:02d}",
-            "f_nen2": f"{stay.checkout.year:04d}",
-            "f_tuki2": f"{stay.checkout.month:02d}",
-            "f_hi2": f"{stay.checkout.day:02d}",
-            "f_otona_su": str(adults),
-            "f_heya_su": "1",
-            "f_sort": "hotel_kin_low",
-            "f_kin2": "0",
-        }
-        if city_key in CITY_DEFAULTS:
-            params_dict["f_chu"] = str(CITY_DEFAULTS[city_key]["rakuten_middle"])
-        url = f"https://search.travel.rakuten.co.jp/ds/vacant/searchVacant?{urlencode(params_dict)}"
-        summary = f"라쿠텐 트래블 성인 {adults}명 1실 + 요금 낮은순"
+        url = build_rakuten_global_search_url(
+            city_key,
+            stay.checkin.strftime("%Y%m%d"),
+            stay.checkout.strftime("%Y%m%d"),
+            adults=adults,
+            rooms=1,
+            sort_key="price_low_to_high",
+        )
+        summary = f"라쿠텐 트래블(글로벌/한국어) 성인 {adults}명 1실 + 낮은 가격순(KRW)"
 
     return PlatformDeeplink(
         provider=provider,

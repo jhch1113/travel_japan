@@ -63,6 +63,7 @@ PROVIDER_LOGIN_URLS: dict[str, str] = {
     "booking": "https://account.booking.com/sign-in",
     "agoda": "https://www.agoda.com/account/signin.html",
     "hotels": "https://jp.hotels.com/login",
+    "rakuten": "https://travel.rakuten.com/kor/ko-kr/",
 }
 
 META_FILENAME = ".stayfinder_meta.json"
@@ -118,7 +119,7 @@ class BrowserProfileManager:
     def list_profile_statuses(self) -> list[dict[str, Any]]:
         """Return non-sensitive metadata for each supported platform profile."""
         statuses: list[dict[str, Any]] = []
-        for prov in ("airbnb", "booking", "agoda", "hotels"):
+        for prov in ("airbnb", "booking", "agoda", "hotels", "rakuten"):
             p_dir = self.profile_dir_for(prov)
             meta_file = p_dir / META_FILENAME
             last_login = None

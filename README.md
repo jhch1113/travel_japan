@@ -108,7 +108,7 @@ uv run pytest -q
 
 ---
 
-## 제공 MCP 도구 (8종)
+## 제공 MCP 도구 (12종)
 
 | 도구명 | 설명 |
 |---|---|
@@ -122,6 +122,7 @@ uv run pytest -q
 | `compare_trip_windows` | 날짜 범위 내 모든 N박 구간의 **[왕복 항공권 + N박 숙소 = 합산 총 여행경비]** 비교·정렬 (`dry_run=True` 기본) |
 | `inspect_airbnb_listings` | (`local_personal`) 에어비앤비 상위 후보 상세 페이지를 Chrome으로 열어 전용욕실·역 도보·호스트·후기·총액 추출. 정적 정보(14일)·가격(6시간) 분리 JSON 캐시 히트 시 Chrome 생략 + 가격 변동 보고 |
 | `query_cached_airbnb` | **[Chrome·API 0회]** 로컬에 축적된 에어비앤비 메타데이터+가격 스냅샷을 일정·예산·평점·지역·가격하락 조건으로 즉시 조회 |
+| `search_rakuten_global` | (`local_personal` · **SerpApi 0회**) 일본 API 지역락 없이 글로벌 라쿠텐 트래블(`travel.rakuten.com/kor/ko-kr/`)에서 KRW 총액·전용욕실·역 도보·평점·쿠폰 수집 (6시간 SQLite 캐시) |
 | `verify_top_candidates_logged_in` | (`local_personal`) 상위 N개 OTA 후보를 내 로그인 Chrome 세션으로 열어 회원 할인가 재확인 |
 
 ---
@@ -152,6 +153,9 @@ uv run stayfinder inspect-airbnb 974945404048276691 --checkin 2027-01-04 --check
 
 # 6. [Chrome·API 0회] 로컬 에어비앤비 캐시 조회 (전용욕실 확정 + 1박 6만원 이하)
 uv run stayfinder airbnb-cache --nights 5 --max-per-night-krw 60000 --confirmed-private
+
+# 7. [local_personal · SerpApi 0회] 글로벌 라쿠텐 트래블 검색 (선택: `auth login --provider rakuten`으로 쿠폰/회원가 연동)
+uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 2027-01-08 --adults 1 --min-rating 7.0 --max-per-night-krw 60000 --max-pages 5 --confirmed-only
 ```
 
 ---
