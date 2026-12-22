@@ -90,9 +90,16 @@ def classify_room_and_bathroom(
     amenities: list[str] | None = None,
     is_entire_home_filtered: bool = False,
     exclude_guesthouses: bool = True,
+    is_property_level_fallback: bool = False,
 ) -> RoomBathClassification:
-    """Classify private room and en-suite private bathroom status from structured text signals."""
+    """Classify private room and en-suite private bathroom status from structured text signals.
+
+    When `is_property_level_fallback=True` (e.g., list-level aggregator offers without room plans),
+    property-wide descriptions/amenities cannot reliably confirm an individual room has a private
+    bath (hybrid/shared-bath hotels often mention both), so only explicit room-level signals confirm.
+    """
     amenity_text = " / ".join(amenities or [])
+    room_only_corpus = room_type or ""
     room_plan_corpus = " | ".join(
         part for part in (room_type, plan_description, amenity_text) if part
     )
@@ -131,8 +138,9 @@ def classify_room_and_bathroom(
             private_room_hits.append(label)
 
     private_bath_hits: list[str] = []
+    bath_search_corpus = room_only_corpus if is_property_level_fallback else room_plan_corpus
     for label, pattern in PRIVATE_BATH_PATTERNS:
-        if pattern.search(room_plan_corpus):
+        if pattern.search(bath_search_corpus):
             private_bath_hits.append(label)
 
     if is_entire_home_filtered:

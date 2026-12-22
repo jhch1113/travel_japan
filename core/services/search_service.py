@@ -143,13 +143,14 @@ class StaySearchService:
                 "현재 public_api 모드이므로 에어비앤비 브라우저 조회 및 로그인 회원가 검증은 실행되지 않습니다."
             )
 
+        # Stage 1C caps detail breakdowns globally at `query.detail_top_n` across all windows.
         serp_detail_planned = 0
         if (
             self.settings.has_serpapi_key
             and self.serpapi_provider is not None
             and query.detail_top_n > 0
         ):
-            serp_detail_planned = query.detail_top_n * selected_win
+            serp_detail_planned = query.detail_top_n
 
         return DryRunEstimate(
             total_sliding_windows=total_win,

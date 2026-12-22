@@ -145,6 +145,12 @@ def extract_ota_logged_in_total_jpy(
     candidates: list[int] = []
 
     for currency_hint, pat in patterns:
+        pat_is_total = (
+            "total" in pat.pattern.lower()
+            or "총액" in pat.pattern
+            or "총\\s*요금" in pat.pattern
+            or "合計" in pat.pattern
+        )
         for raw_val in pat.findall(html):
             raw_num = float(str(raw_val).replace(",", ""))
             if raw_num <= 0:
@@ -156,12 +162,19 @@ def extract_ota_logged_in_total_jpy(
             )
             if val <= 0:
                 continue
-            # Detect if OTA displayed per-night price instead of multi-night total:
-            # If nights >= 2 and extracted value is close to 1/nights of reference total, multiply by nights
+            # Detect if OTA displayed per-night price instead of multi-night total.
+            # Guard 2-night stays where a legitimate 50%-off total equals 1/2 of reference!
             if (
-                nights >= 2
-                and reference_public_total_jpy > 0
-                and 0.45 <= (val * nights) / reference_public_total_jpy <= 1.15
+                reference_public_total_jpy > 0
+                and not pat_is_total
+                and (
+                    (nights >= 3 and 0.60 <= (val * nights) / reference_public_total_jpy <= 1.15)
+                    or (
+                        nights == 2
+                        and provider_key == "agoda"
+                        and 0.80 <= (val * nights) / reference_public_total_jpy <= 1.15
+                    )
+                )
             ):
                 val = val * nights
 

@@ -126,6 +126,8 @@ def build_flight_deeplinks(
     nonstop_only: bool = True,
     arrival_id: str | None = None,
     google_flights_direct_url: str | None = None,
+    outbound_times: str | None = None,
+    return_times: str | None = None,
 ) -> list[FlightDeeplink]:
     """Build zero-cost pre-filtered search URLs for Google Flights, Naver 항공, Skyscanner, and Trip.com."""
     norm_origin = normalize_origin_code(origin)
@@ -135,7 +137,10 @@ def build_flight_deeplinks(
     primary_dest = arr_meta["primary_airport"]
 
     stop_label = "직항 우선" if nonstop_only else "전체(경유 포함)"
-    summary = f"{norm_origin} → {arr_meta['arrival_id']} 왕복 · 성인 {adults}명 · {stop_label}"
+    time_hint = ""
+    if outbound_times or return_times:
+        time_hint = f" · 희망시간(출발 {outbound_times or '전체'} / 귀국 {return_times or '전체'}, 사이트 내 재필터 필요)"
+    summary = f"{norm_origin} → {arr_meta['arrival_id']} 왕복 · 성인 {adults}명 · {stop_label}{time_hint}"
 
     # 1. Google Flights
     if google_flights_direct_url:
@@ -340,7 +345,7 @@ class SerpApiFlightsProvider:
             outbound_times=outbound_times,
             return_times=return_times,
         )
-        return self.cache.get(key) is not None
+        return self.cache.has_valid(key)
 
     async def search_window(
         self,
@@ -360,6 +365,7 @@ class SerpApiFlightsProvider:
         mock: bool = False,
         max_price_krw: int | None = None,
         max_offers: int = 8,
+        http_client: httpx.AsyncClient | None = None,
     ) -> tuple[FlightWindowResult, bool]:
         """Search round-trip flights for one date window.
 
@@ -434,8 +440,9 @@ class SerpApiFlightsProvider:
         made_live_call = False
 
         if cached_payload is None:
-            owns_client = self._client is None
-            client = self._client or httpx.AsyncClient(timeout=25.0)
+            active_client = http_client or self._client
+            owns_client = active_client is None
+            client = active_client or httpx.AsyncClient(timeout=25.0)
             try:
                 params = self.build_query_params(
                     origin=norm_origin,
@@ -571,7 +578,7 @@ class SerpApiFlightsProvider:
             max_stops=max_stops,
             outbound_times=outbound_times,
         )
-        return self.cache.get(key) is not None
+        return self.cache.has_valid(key)
 
     async def search_oneway_day(
         self,
@@ -588,6 +595,7 @@ class SerpApiFlightsProvider:
         force_refresh: bool = False,
         mock: bool = False,
         max_offers: int = 5,
+        http_client: httpx.AsyncClient | None = None,
     ) -> tuple[FlightMatrixDaySnapshot, bool]:
         """Search one-way flights for a single date & direction.
 
@@ -645,8 +653,9 @@ class SerpApiFlightsProvider:
         made_live_call = False
 
         if cached_payload is None:
-            owns_client = self._client is None
-            client = self._client or httpx.AsyncClient(timeout=25.0)
+            active_client = http_client or self._client
+            owns_client = active_client is None
+            client = active_client or httpx.AsyncClient(timeout=25.0)
             try:
                 params = self.build_oneway_query_params(
                     origin=norm_origin,

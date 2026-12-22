@@ -7,6 +7,7 @@ for any CAPTCHA/verification gates, and extracts listings with `location_precisi
 
 from __future__ import annotations
 
+import calendar
 from datetime import date, datetime, timezone
 import html as html_lib
 import json
@@ -105,16 +106,88 @@ class AirbnbBrowserProvider(BaseProvider):
                 )
 
                 html = await page.content()
+                max_pn_jpy = self._effective_max_per_night_jpy(query, stay)
                 raw_records = extract_airbnb_listings_from_html(
-                    html, jpy_to_krw_rate=query.jpy_to_krw_rate, nights=stay.nights
+                    html,
+                    jpy_to_krw_rate=query.jpy_to_krw_rate,
+                    nights=stay.nights,
+                    max_per_night_jpy=max_pn_jpy,
+                    reference_year=stay.checkin.year,
                 )
             finally:
                 await context.close()
 
+        # Batch-persist search-card prices + stub metadata once per page (instead of N file rewrites)
+        cached_lookup: dict[str, tuple[dict[str, Any] | None, int | None]] = {}
+        try:
+            batch_records = []
+            for rec in raw_records:
+                rid = str(rec.get("room_id") or "").strip()
+                tj = int(rec.get("total_price_jpy") or 0)
+                if not rid or tj <= 0:
+                    continue
+                price = build_price_breakdown(
+                    total_price_jpy=tj,
+                    nights=stay.nights,
+                    adults=query.room.adults,
+                    city=query.location.city,
+                    jpy_to_krw_rate=query.jpy_to_krw_rate,
+                    taxes_and_fees_included=True,
+                    cleaning_fee_jpy=rec.get("cleaning_fee_jpy"),
+                )
+                r_raw = rec.get("rating")
+                rating_5 = (
+                    round(float(r_raw) / 2.0, 2)
+                    if (r_raw is not None and float(r_raw) > 5.0)
+                    else (float(r_raw) if r_raw is not None else None)
+                )
+                batch_records.append(
+                    {
+                        "room_id": rid,
+                        "checkin": stay.checkin,
+                        "checkout": stay.checkout,
+                        "adults": query.room.adults,
+                        "total_price_jpy": price.total_price_jpy,
+                        "total_price_krw": price.total_price_krw,
+                        "per_night_jpy": price.per_night_jpy,
+                        "per_night_krw": price.per_night_krw,
+                        "title": rec.get("title"),
+                        "area_name": rec.get("area_name"),
+                        "bath_text": rec.get("bath_text"),
+                        "rating_5": rating_5,
+                        "review_count": rec.get("review_count"),
+                        "lat": rec.get("lat"),
+                        "lon": rec.get("lon"),
+                    }
+                )
+            cached_lookup = self.metadata_store.record_search_prices_batch(batch_records)
+        except Exception:  # noqa: BLE001
+            cached_lookup = {}
+
         offers: list[PlatformOffer] = []
         for rec in raw_records:
-            offers.extend(self.normalize(rec, query, stay))
+            rid = str(rec.get("room_id") or "").strip()
+            cached_meta = cached_lookup.get(rid, (None, None))[0]
+            enriched_rec = dict(rec)
+            if cached_meta is not None:
+                enriched_rec["_cached_detail_meta"] = cached_meta
+            offers.extend(self.normalize(enriched_rec, query, stay))
         return offers
+
+    @staticmethod
+    def _effective_max_per_night_jpy(query: SearchQuery, stay: DateStay) -> int | None:
+        limits: list[int] = []
+        if query.room.max_per_night_jpy is not None:
+            limits.append(query.room.max_per_night_jpy)
+        if query.room.max_per_night_krw is not None:
+            limits.append(int(round(query.room.max_per_night_krw / query.jpy_to_krw_rate)))
+        if query.room.max_total_jpy is not None:
+            limits.append(int(round(query.room.max_total_jpy / max(1, stay.nights))))
+        if query.room.max_total_krw is not None:
+            limits.append(
+                int(round((query.room.max_total_krw / query.jpy_to_krw_rate) / max(1, stay.nights)))
+            )
+        return min(limits) if limits else None
 
     def normalize(
         self,
@@ -158,35 +231,31 @@ class AirbnbBrowserProvider(BaseProvider):
         bath_status = cls.bathroom_status
         evidence = list(cls.evidence)
 
-        # Record dynamic search price & auto-enrich from long-term static room metadata cache
-        try:
-            cached_meta, _delta = self.metadata_store.record_search_price(
-                room_id=room_id,
-                checkin=stay.checkin,
-                checkout=stay.checkout,
-                adults=query.room.adults,
-                total_price_jpy=price.total_price_jpy,
-                total_price_krw=price.total_price_krw,
-                per_night_jpy=price.per_night_jpy,
-                per_night_krw=price.per_night_krw,
-            )
-            if cached_meta:
-                if lat is None and cached_meta.get("lat") is not None:
-                    lat = cached_meta["lat"]
-                if lon is None and cached_meta.get("lon") is not None:
-                    lon = cached_meta["lon"]
-                if not area_name and cached_meta.get("location_area"):
-                    area_name = str(cached_meta["location_area"])
-                if cached_meta.get("nearest_station_name"):
-                    station_name = str(cached_meta["nearest_station_name"])
-                if cached_meta.get("nearest_station_walk_min") is not None:
-                    station_walk_min = int(cached_meta["nearest_station_walk_min"])
-                cached_bath = cached_meta.get("bathroom_status")
-                if cached_bath in ("confirmed_private", "shared_excluded"):
-                    bath_status = BathroomStatus(cached_bath)
-                    evidence.append(f"cached_detail:{cached_bath}")
-        except Exception:  # noqa: BLE001
-            pass
+        # Enrich from long-term static room metadata cache (if inspected previously)
+        # Note: respect cached detail verdict even when it is UNKNOWN (overrides optimistic card filter)
+        cached_meta = raw_item.get("_cached_detail_meta")
+        if cached_meta is None:
+            try:
+                cached_meta = self.metadata_store.get_static_metadata(room_id)
+                if cached_meta and cached_meta.get("source") == "search_card":
+                    cached_meta = None
+            except Exception:  # noqa: BLE001
+                cached_meta = None
+        if isinstance(cached_meta, dict):
+            if lat is None and cached_meta.get("lat") is not None:
+                lat = cached_meta["lat"]
+            if lon is None and cached_meta.get("lon") is not None:
+                lon = cached_meta["lon"]
+            if not area_name and cached_meta.get("location_area"):
+                area_name = str(cached_meta["location_area"])
+            if cached_meta.get("nearest_station_name"):
+                station_name = str(cached_meta["nearest_station_name"])
+            if cached_meta.get("nearest_station_walk_min") is not None:
+                station_walk_min = int(cached_meta["nearest_station_walk_min"])
+            cached_bath = cached_meta.get("bathroom_status")
+            if cached_bath in ("confirmed_private", "shared_excluded", "unknown"):
+                bath_status = BathroomStatus(cached_bath)
+                evidence.append(f"cached_detail:{cached_bath}")
 
         raw_rating = raw_item.get("rating")
         rating_10 = (
@@ -260,11 +329,12 @@ class AirbnbBrowserProvider(BaseProvider):
         """
         assert_personal_mode_allowed(mode)
         nights = max(1, (checkout - checkin).days)
-        clean_ids = [
+        all_clean_ids = [
             _normalize_airbnb_room_id(rid)
             for rid in room_ids
             if _normalize_airbnb_room_id(rid)
-        ][:5]
+        ]
+        clean_ids = all_clean_ids[:5]
 
         batch = AirbnbInspectionBatch(
             checkin=checkin,
@@ -273,6 +343,10 @@ class AirbnbBrowserProvider(BaseProvider):
             adults=adults,
             jpy_to_krw_rate=jpy_to_krw_rate,
         )
+        if len(all_clean_ids) > 5:
+            batch.notes.append(
+                f"최대 5개 제한으로 입력된 {len(all_clean_ids)}개 중 앞 5개만 점검합니다 (제외: {', '.join(all_clean_ids[5:])})."
+            )
         if not clean_ids:
             batch.notes.append("검사할 유효한 Airbnb room_id가 없습니다.")
             return batch
@@ -419,6 +493,7 @@ def extract_airbnb_listings_from_html(
     jpy_to_krw_rate: float = 9.35,
     nights: int = 4,
     max_per_night_jpy: int | None = None,
+    reference_year: int | None = None,
 ) -> list[dict[str, Any]]:
     """Pure HTML/JSON parser extracting Airbnb search results (unit-testable without launching Chrome)."""
     results: list[dict[str, Any]] = []
@@ -498,12 +573,20 @@ def extract_airbnb_listings_from_html(
             )
 
     if results:
+        if max_per_night_jpy is not None and nights > 0:
+            results = [
+                r for r in results if r["total_price_jpy"] / nights <= max_per_night_jpy
+            ]
         return results
 
     # Strategy 2: rendered DOM cards (airbnb.co.kr, ₩ text). Split per card-container.
     results.extend(
         _extract_cards_from_dom(
-            html, jpy_to_krw_rate=jpy_to_krw_rate, nights=nights, seen_ids=seen_ids
+            html,
+            jpy_to_krw_rate=jpy_to_krw_rate,
+            nights=nights,
+            seen_ids=seen_ids,
+            reference_year=reference_year,
         )
     )
     if max_per_night_jpy is not None and nights > 0:
@@ -542,7 +625,12 @@ def _html_to_lines(fragment: str) -> list[str]:
 
 
 def _extract_cards_from_dom(
-    html: str, *, jpy_to_krw_rate: float, nights: int, seen_ids: set[str]
+    html: str,
+    *,
+    jpy_to_krw_rate: float,
+    nights: int,
+    seen_ids: set[str],
+    reference_year: int | None = None,
 ) -> list[dict[str, Any]]:
     starts = [m.start() for m in _CARD_START_RE.finditer(html)]
     out: list[dict[str, Any]] = []
@@ -575,8 +663,15 @@ def _extract_cards_from_dom(
         dm = _KO_DATE_SPAN_RE.search(text)
         if dm and nights > 0:
             m1, d1, m2, d2 = int(dm.group(1)), int(dm.group(2)), dm.group(3), int(dm.group(4))
-            span = (d2 - d1) if not m2 or int(m2) == m1 else (d2 + 31 - d1)
-            if span != nights:
+            eff_year = reference_year or date.today().year
+            if not m2 or int(m2) == m1:
+                span = d2 - d1
+            elif 1 <= m1 <= 12:
+                days_in_m1 = calendar.monthrange(eff_year, m1)[1]
+                span = days_in_m1 - d1 + d2
+            else:
+                span = d2 + 31 - d1
+            if span > 0 and span != nights:
                 continue
 
         total_jpy: int | None = None
@@ -834,7 +929,10 @@ def extract_airbnb_detail_from_html(
     property_type_summary = " · ".join(dict.fromkeys(overview_lines[:4]))[:220]
 
     has_entire = bool(_ENTIRE_HOME_DETAIL_RE.search(plain_text))
-    has_private_or_shared_room = bool(_PRIVATE_OR_SHARED_ROOM_RE.search(property_type_summary or plain_text[:1500]))
+    # Only scan the top overview summary for private/shared room labels so review/description
+    # mentions like "호스텔 근처" or "개인실 아님" don't falsely mark an entire home as non-entire.
+    overview_probe = property_type_summary or plain_text[:600]
+    has_private_or_shared_room = bool(_PRIVATE_OR_SHARED_ROOM_RE.search(overview_probe))
     if has_entire and not has_private_or_shared_room:
         is_entire_home: bool | None = True
     elif has_private_or_shared_room and not has_entire:
@@ -842,7 +940,7 @@ def extract_airbnb_detail_from_html(
     else:
         is_entire_home = True if has_entire else None
 
-    # 3. Bathroom status & evidence
+    # 3. Bathroom status & evidence (check mixed private+shared FIRST so branch is reachable)
     bath_evidence: list[str] = []
     shared_m = _SHARED_BATH_DETAIL_RE.search(plain_text)
     private_m = _PRIVATE_BATH_DETAIL_RE.search(plain_text)
@@ -860,18 +958,18 @@ def extract_airbnb_detail_from_html(
             if len(bath_evidence) >= 3:
                 break
 
-    if shared_m and not private_m:
+    if shared_m and private_m:
+        bath_status = BathroomStatus.UNKNOWN
+        bath_summary = f"전용({private_m.group(1)})·공용({shared_m.group(1)}) 혼재 — 직접 확인 필요"
+    elif shared_m:
         bath_status = BathroomStatus.SHARED_EXCLUDED
         bath_summary = f"공용 욕실 표현 감지: {shared_m.group(1)}"
     elif private_m:
         bath_status = BathroomStatus.CONFIRMED_PRIVATE
         bath_summary = f"전용 욕실 명시: {private_m.group(1)}"
-    elif is_entire_home is True and bath_count_m and not shared_m:
+    elif is_entire_home is True and bath_count_m:
         bath_status = BathroomStatus.CONFIRMED_PRIVATE
         bath_summary = f"집 전체 단독 사용 + {bath_count_m.group(1)}"
-    elif shared_m and private_m:
-        bath_status = BathroomStatus.UNKNOWN
-        bath_summary = f"전용({private_m.group(1)})·공용({shared_m.group(1)}) 혼재 — 직접 확인 필요"
     else:
         bath_status = BathroomStatus.UNKNOWN
         bath_summary = bath_count_m.group(1) if bath_count_m else "욕실 전용 여부 문구 미확인"
@@ -923,7 +1021,7 @@ def extract_airbnb_detail_from_html(
                         station_snippets.append(ln[:100])
                         break
 
-    loc_m = _LOCATION_AREA_RE.search(plain_text)
+    loc_m = _LOCATION_AREA_RE.search(main_text) or _LOCATION_AREA_RE.search(plain_text)
     location_area = loc_m.group(1).strip() if loc_m else None
 
     lat: float | None = None
@@ -1008,10 +1106,17 @@ def extract_airbnb_detail_from_html(
         if len(review_highlights) >= 3:
             break
 
-    # 6b. DOM review blocks fallback
+    # 6b. DOM review blocks fallback (slice between consecutive `data-review-id` markers
+    #     instead of stopping at the first inner `</div>` tag)
     if len(review_highlights) < 3:
-        for rb in _REVIEW_BLOCK_RE.finditer(html):
-            r_lines = [ln for ln in _html_to_lines(rb.group("body")) if len(ln) >= 20]
+        rv_starts = [
+            m.start()
+            for m in re.finditer(r'data-review-id=["\'][^"\']+["\']', html, re.IGNORECASE)
+        ]
+        for idx, st in enumerate(rv_starts):
+            end = min(rv_starts[idx + 1] if idx + 1 < len(rv_starts) else len(html), st + 2500)
+            chunk = html[st:end]
+            r_lines = [ln for ln in _html_to_lines(chunk) if len(ln) >= 20]
             if r_lines:
                 snippet = max(r_lines, key=len)[:180]
                 if snippet not in review_highlights:
@@ -1019,10 +1124,10 @@ def extract_airbnb_detail_from_html(
             if len(review_highlights) >= 3:
                 break
 
-    # 7. Stay total price
+    # 7. Stay total price (scan `main_text` first to avoid footer/carousel amounts)
     total_jpy: int | None = None
     price_text: str | None = None
-    m_ko = _KO_TOTAL_RE.search(plain_text) or _KO_TOTAL_PREFIX_RE.search(plain_text)
+    m_ko = _KO_TOTAL_RE.search(main_text) or _KO_TOTAL_PREFIX_RE.search(main_text)
     if m_ko:
         krw_val = int(m_ko.group(1).replace(",", ""))
         total_jpy = int(round(krw_val / jpy_to_krw_rate))
@@ -1030,16 +1135,24 @@ def extract_airbnb_detail_from_html(
     else:
         m_jpy = re.search(
             r"(?:총액|총\s*요금|total|合計)\s*[¥￥]\s*([0-9][0-9,]*)|[¥￥]\s*([0-9][0-9,]*)\s*(?:총액|total|合計)",
-            plain_text,
+            main_text,
             re.IGNORECASE,
         )
         if m_jpy:
             total_jpy = int((m_jpy.group(1) or m_jpy.group(2)).replace(",", ""))
             price_text = m_jpy.group(0).strip()
         else:
-            total_jpy = _extract_price_text_to_total_jpy(
-                plain_text, jpy_to_krw_rate=jpy_to_krw_rate, nights=nights
+            # Restrict fallback to price-context lines inside main_text (never blind max over full HTML)
+            price_lines = "\n".join(
+                ln
+                for ln in main_text.splitlines()
+                if re.search(r"(총|합계|요금|박|total|night|合計)", ln, re.IGNORECASE)
+                and re.search(r"[₩￦¥￥]", ln)
             )
+            if price_lines:
+                total_jpy = _extract_price_text_to_total_jpy(
+                    price_lines, jpy_to_krw_rate=jpy_to_krw_rate, nights=nights
+                )
 
     total_krw = int(round(total_jpy * jpy_to_krw_rate)) if total_jpy else None
     per_night_jpy = int(round(total_jpy / nights)) if total_jpy else None

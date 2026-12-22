@@ -158,6 +158,16 @@ def _strip_none(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None and v != [] and v != {}}
 
 
+def _hhmm(time_str: str) -> str:
+    """Safely extract HH:MM from `'YYYY-MM-DD HH:MM'`, ISO timestamps, or `'HH:MM'`."""
+    s = (time_str or "").strip()
+    if "T" in s:
+        s = s.split("T", 1)[1]
+    elif " " in s:
+        s = s.split(" ", 1)[1]
+    return s[:5]
+
+
 def _compact_stay(stay: Any) -> dict[str, Any]:
     """Token-efficient projection of `MergedStay` preserving all decision-relevant facts."""
     platform_prices: dict[str, int] = {}
@@ -225,7 +235,7 @@ def _compact_flight_report(report: Any, *, include_all_deeplinks: bool = False) 
         compact_offers = []
         for off in w.offers:
             route = " -> ".join(
-                f"{lg.departure_airport_id}({lg.departure_time[-5:]})-{lg.arrival_airport_id}({lg.arrival_time[-5:]})"
+                f"{lg.departure_airport_id}({_hhmm(lg.departure_time)})-{lg.arrival_airport_id}({_hhmm(lg.arrival_time)})"
                 for lg in off.legs
             )
             compact_offers.append(
@@ -420,7 +430,9 @@ async def search_stays(
             "excluded_budget_or_rating_count": report.excluded_budget_or_rating_count,
             "exchange_rate_jpy_to_krw": report.query.jpy_to_krw_rate,
             "dry_run_estimate": (
-                report.dry_run_estimate.model_dump() if report.dry_run_estimate else None
+                report.dry_run_estimate.model_dump()
+                if (report.dry_run_estimate and (dry_run or verbose))
+                else None
             ),
             "provider_statuses": [
                 _strip_none(s.model_dump()) for s in report.provider_statuses
@@ -558,8 +570,9 @@ async def get_price_history(
     max_per_night_krw: int | None = None,
     only_drops: bool = False,
     limit: int = 20,
+    verbose: bool = False,
 ) -> dict[str, Any]:
-    """SQLite에 누적 기록된 숙소 가격 히스토리와 직전 조회 대비 가격 하락 내역을 반환합니다."""
+    """SQLite에 누적 기록된 숙소 가격 히스토리와 직전 조회 대비 가격 하락 내역을 반환합니다 (기본 슬림 JSON)."""
     settings = get_settings()
     store = PriceHistoryStore(settings.cache_db_path)
     items = store.query_latest_summary(
@@ -569,10 +582,27 @@ async def get_price_history(
         only_drops=only_drops,
         limit=max(1, min(limit, 50)),
     )
-    return {
-        "count": len(items),
-        "items": items,
-    }
+    if verbose:
+        return {"count": len(items), "items": items}
+    slim_items = [
+        _strip_none(
+            {
+                "name": it.get("canonical_name"),
+                "city": it.get("city"),
+                "dates": f"{it.get('checkin')}~{it.get('checkout')}",
+                "nights": it.get("nights"),
+                "provider": it.get("best_provider"),
+                "total_jpy": it.get("best_total_jpy"),
+                "per_night_krw": it.get("best_per_night_krw"),
+                "change_jpy": it.get("price_change_jpy")
+                if it.get("price_change_jpy")
+                else None,
+                "min_jpy": it.get("min_seen_jpy"),
+            }
+        )
+        for it in items
+    ]
+    return {"count": len(slim_items), "items": slim_items}
 
 
 @mcp.tool()
@@ -585,6 +615,7 @@ async def inspect_airbnb_listings(
     locale: str = "ko",
     use_cache: bool = True,
     force_refresh: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """[local_personal 전용] 에어비앤비 상위 후보(최대 5개) 상세 페이지를 로그인된 Chrome으로 열어 전용욕실 여부, 역 도보 설명, 호스트/슈퍼호스트, 평점·후기 요약, 총액을 정밀 추출합니다. 정적 정보(14일)·가격(6시간) 분리 JSON 캐시가 유효하면 Chrome 없이 즉시 반환하고 직전 대비 가격 변동을 보고합니다."""
     if not room_ids:
@@ -611,7 +642,7 @@ async def inspect_airbnb_listings(
 
     provider = AirbnbBrowserProvider(settings, allow_interactive_cli_prompt=False)
     batch = await provider.inspect_listings(
-        room_ids[:5],
+        room_ids,
         checkin=ci,
         checkout=co,
         adults=adults,
@@ -621,6 +652,18 @@ async def inspect_airbnb_listings(
         use_cache=use_cache,
         force_refresh=force_refresh,
     )
+    listings_out = []
+    for item in batch.listings:
+        d = item.model_dump(
+            mode="json",
+            exclude=set() if verbose else {"inspected_at", "property_type_summary", "price_text"},
+        )
+        if not verbose:
+            for key in ("bathroom_evidence", "station_walk_snippets", "review_highlights"):
+                if isinstance(d.get(key), list):
+                    d[key] = d[key][:2]
+        listings_out.append(_strip_none(d))
+
     return _strip_none(
         {
             "checkin": batch.checkin.isoformat(),
@@ -632,15 +675,7 @@ async def inspect_airbnb_listings(
             "price_changes": batch.price_changes or None,
             "paused_challenge": True if batch.paused_challenge else None,
             "notes": batch.notes,
-            "listings": [
-                _strip_none(
-                    item.model_dump(
-                        mode="json",
-                        exclude={"inspected_at", "property_type_summary", "price_text"},
-                    )
-                )
-                for item in batch.listings
-            ],
+            "listings": listings_out,
         }
     )
 
@@ -657,6 +692,7 @@ async def query_cached_airbnb(
     confirmed_private_only: bool = False,
     only_price_drops: bool = False,
     limit: int = 15,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """[Chrome·API 0회 · 초저토큰] 로컬에 축적된 에어비앤비 정적 메타데이터(욕실·역·좌표·후기) + 가격 스냅샷 JSON을 조인해 일정·예산·평점·지역·가격하락 조건으로 즉시 필터링합니다."""
     settings = get_settings()
@@ -673,7 +709,13 @@ async def query_cached_airbnb(
         only_price_drops=only_price_drops,
         limit=max(1, min(limit, 50)),
     )
-    return {"chrome_launched": False, "count": len(rows), **store.stats(), "rooms": rows}
+    stats = store.stats()
+    if not verbose:
+        stats = {
+            "cached_rooms": stats["cached_rooms"],
+            "cached_price_snapshots": stats["cached_price_snapshots"],
+        }
+    return {"chrome_launched": False, "count": len(rows), **stats, "rooms": rows}
 
 
 @mcp.tool()

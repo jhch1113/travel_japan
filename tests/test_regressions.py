@@ -222,7 +222,9 @@ async def test_serpapi_error_not_cached_and_link_domain_and_formatted_price_fall
     assert len(offers) == 1
     assert offers[0].provider == PlatformId.BOOKING
     assert offers[0].price.total_price_jpy == 38400
-    assert offers[0].bathroom_status == BathroomStatus.CONFIRMED_PRIVATE
+    # List-level fallback offers (no room/plan breakdown) stay UNKNOWN conservatively
+    # so hybrid/shared-bath hotels like Hotel Meigetsu aren't falsely marked confirmed_private.
+    assert offers[0].bathroom_status == BathroomStatus.UNKNOWN
 
 
 def test_airbnb_parser_handles_empty_primary_line_room_category_and_krw_total() -> None:
@@ -531,9 +533,11 @@ async def test_serpapi_list_fallback_emits_google_hotels_and_prompt_filters(
     req_params = route.calls[0].request.url.params
     assert req_params.get("rating") == "8"
     assert req_params.get("min_price") == "3500"
-    assert req_params.get("max_price") == str(int(round(65000 / 9.35)))
+    # Rounded UP to nearest ¥100 bucket (6952 -> 7000) to avoid cache busts from tiny FX drift
+    assert req_params.get("max_price") == "7000"
     assert "hotel_class" not in req_params  # Must NOT block mansions/apartments/2-star business hotels
-    assert "Shinjuku" in (req_params.get("q") or "")
+    # Default Tokyo query has 2 priority hubs (shinjuku, shibuya); query stays city-wide to avoid starving results
+    assert req_params.get("q") == "Tokyo Japan"
 
     assert len(offers) == 1
     assert offers[0].provider == PlatformId.GOOGLE_HOTELS

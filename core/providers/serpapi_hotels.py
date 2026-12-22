@@ -8,6 +8,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 import re
 from typing import Any
@@ -74,6 +75,7 @@ class SerpApiHotelsProvider(BaseProvider):
         self.settings = settings
         self.cache = cache
         self._client = http_client
+        self.live_http_calls: int = 0
 
     def _effective_max_per_night_jpy(
         self, query: SearchQuery, stay: DateStay
@@ -89,18 +91,23 @@ class SerpApiHotelsProvider(BaseProvider):
             limits.append(
                 int(round((query.room.max_total_krw / query.jpy_to_krw_rate) / max(1, stay.nights)))
             )
-        return min(limits) if limits else None
+        if not limits:
+            return None
+        # Round UP to nearest ¥100 bucket so tiny daily FX drift (e.g. 8.32 -> 8.31)
+        # doesn't bust the SerpApi SQLite cache while exact KRW post-filtering still applies.
+        raw_min = min(limits)
+        return int(math.ceil(raw_min / 100.0) * 100)
 
     def _build_query_params(self, query: SearchQuery, stay: DateStay) -> dict[str, Any]:
         city_key = query.location.city.lower()
         city_meta = CITY_DEFAULTS.get(city_key, {"display_en": query.location.city.title()})
         city_en = city_meta.get("display_en", query.location.city.title())
 
-        # Focus search query around priority hubs when configured (allows hotels, business hotels, mansions, apart-hotels)
+        # Include a single priority hub when specified, but avoid joining 2+ hubs
+        # ("Shinjuku Shibuya Tokyo Japan") which severely starves Google Hotels results.
         hubs = [h.strip().title() for h in query.location.priority_hubs if h.strip()]
-        if hubs:
-            hub_phrase = " ".join(hubs[:2])
-            search_q = f"{hub_phrase} {city_en} Japan"
+        if len(hubs) == 1:
+            search_q = f"{hubs[0]} {city_en} Japan"
         else:
             search_q = f"{city_en} Japan"
 
@@ -193,6 +200,7 @@ class SerpApiHotelsProvider(BaseProvider):
             try:
                 params = self._build_detail_params(property_token, query, stay)
                 resp = await client.get(SERPAPI_ENDPOINT, params=params)
+                self.live_http_calls += 1
                 resp.raise_for_status()
                 cached_payload = resp.json()
                 if isinstance(cached_payload, dict) and cached_payload.get("error"):
@@ -249,6 +257,7 @@ class SerpApiHotelsProvider(BaseProvider):
             try:
                 params = self._build_query_params(query, stay)
                 resp = await client.get(SERPAPI_ENDPOINT, params=params)
+                self.live_http_calls += 1
                 resp.raise_for_status()
                 cached_payload = resp.json()
                 if isinstance(cached_payload, dict) and cached_payload.get("error"):
@@ -391,6 +400,7 @@ class SerpApiHotelsProvider(BaseProvider):
                     plan_description=description,
                     amenities=amenities,
                     exclude_guesthouses=query.room.exclude_guesthouses,
+                    is_property_level_fallback=is_list_level_fallback,
                 )
 
                 if link_url:

@@ -15,6 +15,8 @@ Zero dependencies on `interfaces/`, `mcp`, or UI frameworks.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,14 +33,14 @@ def _utcnow() -> datetime:
 
 
 def _is_fresh(cached_at_iso: str | None, max_age_hours: float) -> bool:
-    if not cached_at_iso:
+    if not cached_at_iso or max_age_hours <= 0:
         return False
     try:
         ts = datetime.fromisoformat(cached_at_iso)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         age_hours = (_utcnow() - ts).total_seconds() / 3600.0
-        return age_hours <= max_age_hours
+        return -0.1 <= age_hours <= max_age_hours
     except ValueError:
         return False
 
@@ -66,10 +68,21 @@ class AirbnbMetadataStore:
 
     def _write_json(self, path: Path, data: dict[str, dict[str, Any]]) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.cache_dir), prefix=f".{path.stem}_", suffix=".tmp"
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def get_static_metadata(
         self, room_id: str, *, max_age_hours: float = DEFAULT_STATIC_TTL_HOURS
@@ -112,7 +125,7 @@ class AirbnbMetadataStore:
     ) -> AirbnbDetailInspection | None:
         """Return a complete cached `AirbnbDetailInspection` when both static & price entries are fresh."""
         meta = self.get_static_metadata(room_id, max_age_hours=static_ttl_hours)
-        if not meta:
+        if not meta or meta.get("source") == "search_card":
             return None
         price = self.get_price_snapshot(
             room_id, checkin, checkout, adults, max_age_hours=price_ttl_hours
@@ -178,6 +191,7 @@ class AirbnbMetadataStore:
         meta_store = self._read_json(self.metadata_path)
         meta_entry: dict[str, Any] = {
             "room_id": detail.room_id,
+            "source": "detail",
             "title": detail.title,
             "property_type_summary": detail.property_type_summary,
             "is_entire_home": detail.is_entire_home,
@@ -209,12 +223,27 @@ class AirbnbMetadataStore:
         price_store = self._read_json(self.prices_path)
         pkey = make_price_key(detail.room_id, detail.checkin, detail.checkout, adults)
         prev_entry = price_store.get(pkey)
-        prev_krw = prev_entry.get("total_price_krw") if prev_entry else None
+        prev_krw_raw = prev_entry.get("total_price_krw") if prev_entry else None
         delta_krw: int | None = None
-        if prev_krw is not None and detail.total_price_krw is not None:
-            delta_krw = int(detail.total_price_krw) - int(prev_krw)
-            detail.previous_total_krw = int(prev_krw)
+
+        if (
+            prev_krw_raw is not None
+            and detail.total_price_krw is not None
+            and int(prev_krw_raw) == int(detail.total_price_krw)
+        ):
+            # Unchanged price: preserve any previously recorded real price-change delta
+            stored_prev = prev_entry.get("previous_total_krw")
+            stored_delta = prev_entry.get("price_delta_krw")
+            prev_krw = int(stored_prev) if stored_prev is not None else int(prev_krw_raw)
+            delta_krw = int(stored_delta) if stored_delta is not None else None
+            detail.previous_total_krw = prev_krw
             detail.price_delta_krw = delta_krw
+        else:
+            prev_krw = int(prev_krw_raw) if prev_krw_raw is not None else None
+            if prev_krw is not None and detail.total_price_krw is not None:
+                delta_krw = int(detail.total_price_krw) - prev_krw
+                detail.previous_total_krw = prev_krw
+                detail.price_delta_krw = delta_krw
 
         price_entry: dict[str, Any] = {
             "room_id": detail.room_id,
@@ -235,6 +264,98 @@ class AirbnbMetadataStore:
         self._write_json(self.prices_path, price_store)
         return delta_krw
 
+    def record_search_prices_batch(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        static_ttl_hours: float = DEFAULT_STATIC_TTL_HOURS,
+    ) -> dict[str, tuple[dict[str, Any] | None, int | None]]:
+        """Batch-persist search-card prices and stub metadata with a single read/write per file."""
+        if not records:
+            return {}
+        now_iso = _utcnow().isoformat()
+        meta_store = self._read_json(self.metadata_path)
+        price_store = self._read_json(self.prices_path)
+        meta_dirty = False
+        price_dirty = False
+        out: dict[str, tuple[dict[str, Any] | None, int | None]] = {}
+
+        for rec in records:
+            rid = str(rec["room_id"])
+            ci: date = rec["checkin"]
+            co: date = rec["checkout"]
+            adults = int(rec.get("adults", 1))
+            nights = max(1, (co - ci).days)
+            total_krw = int(rec["total_price_krw"])
+            pkey = make_price_key(rid, ci, co, adults)
+
+            prev_entry = price_store.get(pkey)
+            prev_krw_raw = prev_entry.get("total_price_krw") if prev_entry else None
+            if prev_krw_raw is not None and int(prev_krw_raw) == total_krw:
+                # Preserve prior real drop signal when price is unchanged
+                stored_prev = prev_entry.get("previous_total_krw")
+                stored_delta = prev_entry.get("price_delta_krw")
+                prev_krw = int(stored_prev) if stored_prev is not None else int(prev_krw_raw)
+                delta_krw = int(stored_delta) if stored_delta is not None else None
+            else:
+                prev_krw = int(prev_krw_raw) if prev_krw_raw is not None else None
+                delta_krw = (total_krw - prev_krw) if prev_krw is not None else None
+
+            price_store[pkey] = {
+                k: v
+                for k, v in {
+                    "room_id": rid,
+                    "checkin": ci.isoformat(),
+                    "checkout": co.isoformat(),
+                    "nights": nights,
+                    "adults": adults,
+                    "total_price_jpy": rec.get("total_price_jpy"),
+                    "total_price_krw": total_krw,
+                    "per_night_jpy": rec.get("per_night_jpy"),
+                    "per_night_krw": rec.get("per_night_krw"),
+                    "previous_total_krw": prev_krw,
+                    "price_delta_krw": delta_krw,
+                    "cached_at": now_iso,
+                }.items()
+                if v is not None
+            }
+            price_dirty = True
+
+            # Insert lightweight search-card metadata stub ONLY if no detailed entry exists
+            existing_meta = meta_store.get(rid)
+            if not existing_meta or existing_meta.get("source") == "search_card":
+                stub = {
+                    "room_id": rid,
+                    "source": "search_card",
+                    "title": rec.get("title"),
+                    "location_area": rec.get("area_name"),
+                    "bathroom_status": rec.get("bathroom_status") or "unknown",
+                    "bathroom_summary": rec.get("bath_text") or None,
+                    "rating_5": rec.get("rating_5"),
+                    "rating_10": (
+                        round(float(rec["rating_5"]) * 2.0, 2)
+                        if rec.get("rating_5") is not None
+                        else None
+                    ),
+                    "review_count": rec.get("review_count"),
+                    "lat": rec.get("lat"),
+                    "lon": rec.get("lon"),
+                    "cached_at": now_iso,
+                }
+                meta_store[rid] = {k: v for k, v in stub.items() if v is not None}
+                meta_dirty = True
+                out[rid] = (None, delta_krw)
+            elif _is_fresh(existing_meta.get("cached_at"), static_ttl_hours):
+                out[rid] = (existing_meta, delta_krw)
+            else:
+                out[rid] = (None, delta_krw)
+
+        if price_dirty:
+            self._write_json(self.prices_path, price_store)
+        if meta_dirty:
+            self._write_json(self.metadata_path, meta_store)
+        return out
+
     def record_search_price(
         self,
         *,
@@ -246,37 +367,41 @@ class AirbnbMetadataStore:
         total_price_krw: int,
         per_night_jpy: int,
         per_night_krw: int,
+        title: str | None = None,
+        area_name: str | None = None,
+        bath_text: str | None = None,
+        bathroom_status: str | None = None,
+        rating_5: float | None = None,
+        review_count: int | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
         static_ttl_hours: float = DEFAULT_STATIC_TTL_HOURS,
     ) -> tuple[dict[str, Any] | None, int | None]:
-        """Record a search-card price into `price_snapshots.json` and return any fresh static metadata + price delta."""
-        price_store = self._read_json(self.prices_path)
-        pkey = make_price_key(room_id, checkin, checkout, adults)
-        prev_entry = price_store.get(pkey)
-        prev_krw = prev_entry.get("total_price_krw") if prev_entry else None
-        delta_krw = (total_price_krw - int(prev_krw)) if prev_krw is not None else None
-
-        nights = max(1, (checkout - checkin).days)
-        price_store[pkey] = {
-            k: v
-            for k, v in {
-                "room_id": str(room_id),
-                "checkin": checkin.isoformat(),
-                "checkout": checkout.isoformat(),
-                "nights": nights,
-                "adults": adults,
-                "total_price_jpy": total_price_jpy,
-                "total_price_krw": total_price_krw,
-                "per_night_jpy": per_night_jpy,
-                "per_night_krw": per_night_krw,
-                "previous_total_krw": prev_krw,
-                "price_delta_krw": delta_krw,
-                "cached_at": _utcnow().isoformat(),
-            }.items()
-            if v is not None
-        }
-        self._write_json(self.prices_path, price_store)
-        static_meta = self.get_static_metadata(room_id, max_age_hours=static_ttl_hours)
-        return static_meta, delta_krw
+        """Record one search-card price (delegates to batch helper)."""
+        res = self.record_search_prices_batch(
+            [
+                {
+                    "room_id": room_id,
+                    "checkin": checkin,
+                    "checkout": checkout,
+                    "adults": adults,
+                    "total_price_jpy": total_price_jpy,
+                    "total_price_krw": total_price_krw,
+                    "per_night_jpy": per_night_jpy,
+                    "per_night_krw": per_night_krw,
+                    "title": title,
+                    "area_name": area_name,
+                    "bath_text": bath_text,
+                    "bathroom_status": bathroom_status,
+                    "rating_5": rating_5,
+                    "review_count": review_count,
+                    "lat": lat,
+                    "lon": lon,
+                }
+            ],
+            static_ttl_hours=static_ttl_hours,
+        )
+        return res.get(str(room_id), (None, None))
 
     def query_cached_rooms(
         self,
@@ -377,6 +502,7 @@ class AirbnbMetadataStore:
     ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "room_id": meta.get("room_id"),
+            "source": meta.get("source") if meta.get("source") == "search_card" else None,
             "title": meta.get("title"),
             "area": meta.get("location_area"),
             "station": meta.get("nearest_station_name"),

@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
+import httpx
+
 from core.cache.sqlite_cache import SQLiteCache
 from core.calendar.jp_holidays import score_stay_calendar_surge
 from core.config import AppSettings
@@ -145,6 +147,8 @@ class TripPlannerService:
                     adults=adults,
                     nonstop_only=nonstop_only,
                     arrival_id=eff_arrival,
+                    outbound_times=outbound_times,
+                    return_times=return_times,
                 )
                 report.windows.append(
                     FlightWindowResult(
@@ -163,49 +167,55 @@ class TripPlannerService:
             return report
 
         calls_made = 0
-        for stay in stays:
-            try:
-                win_res, live_called = await self.flights_provider.search_window(
-                    city=city,
-                    origin=norm_origin,
-                    outbound_date=stay.checkin,
-                    return_date=stay.checkout,
-                    adults=adults,
-                    nonstop_only=nonstop_only,
-                    max_stops=max_stops,
-                    outbound_times=outbound_times,
-                    return_times=return_times,
-                    arrival_id=eff_arrival,
-                    jpy_to_krw_rate=fx_rate,
-                    force_refresh=force_refresh,
-                    mock=mock,
-                    max_price_krw=max_price_krw,
-                    max_offers=max_offers_per_window,
-                )
-                if live_called:
-                    calls_made += 1
-                report.windows.append(win_res)
-            except Exception as exc:  # noqa: BLE001
-                report.windows.append(
-                    FlightWindowResult(
+        async with httpx.AsyncClient(timeout=25.0) as shared_client:
+            for stay in stays:
+                try:
+                    win_res, live_called = await self.flights_provider.search_window(
+                        city=city,
+                        origin=norm_origin,
                         outbound_date=stay.checkin,
                         return_date=stay.checkout,
-                        nights=stay.nights,
-                        origin=norm_origin,
-                        destination=eff_arrival,
-                        status="error",
-                        error_message=str(exc),
-                        deeplinks=build_flight_deeplinks(
-                            origin=norm_origin,
-                            city=city,
-                            outbound_date=stay.checkin,
-                            return_date=stay.checkout,
-                            adults=adults,
-                            nonstop_only=nonstop_only,
-                            arrival_id=eff_arrival,
+                        adults=adults,
+                        nonstop_only=nonstop_only,
+                        max_stops=max_stops,
+                        outbound_times=outbound_times,
+                        return_times=return_times,
+                        arrival_id=eff_arrival,
+                        jpy_to_krw_rate=fx_rate,
+                        force_refresh=force_refresh,
+                        mock=mock,
+                        max_price_krw=max_price_krw,
+                        max_offers=max_offers_per_window,
+                        http_client=(
+                            None if self.flights_provider._client is not None else shared_client
                         ),
                     )
-                )
+                    if live_called:
+                        calls_made += 1
+                    report.windows.append(win_res)
+                except Exception as exc:  # noqa: BLE001
+                    report.windows.append(
+                        FlightWindowResult(
+                            outbound_date=stay.checkin,
+                            return_date=stay.checkout,
+                            nights=stay.nights,
+                            origin=norm_origin,
+                            destination=eff_arrival,
+                            status="error",
+                            error_message=str(exc),
+                            deeplinks=build_flight_deeplinks(
+                                origin=norm_origin,
+                                city=city,
+                                outbound_date=stay.checkin,
+                                return_date=stay.checkout,
+                                adults=adults,
+                                nonstop_only=nonstop_only,
+                                arrival_id=eff_arrival,
+                                outbound_times=outbound_times,
+                                return_times=return_times,
+                            ),
+                        )
+                    )
 
         report.serpapi_calls_made = calls_made
         # Sort windows by cheapest flight first (None at bottom)
@@ -353,6 +363,8 @@ class TripPlannerService:
                 adults=adults,
                 nonstop_only=nonstop_only,
                 arrival_id=eff_arrival,
+                outbound_times=outbound_times,
+                return_times=return_times,
             )
             stay_links_dict: dict[str, str] = {}
             if self.stay_service is not None:
@@ -378,54 +390,61 @@ class TripPlannerService:
             )
             return report
 
-        # 2. Execute live/mock flight search per window
+        # 2. Execute live/mock flight search per window (reuse single AsyncClient)
         calls_made = 0
-        for st in stays:
-            win_summary = summaries_by_checkin[st.checkin.isoformat()]
-            try:
-                f_res, live_called = await self.flights_provider.search_window(
-                    city=city,
-                    origin=norm_origin,
-                    outbound_date=st.checkin,
-                    return_date=st.checkout,
-                    adults=adults,
-                    nonstop_only=nonstop_only,
-                    max_stops=max_stops,
-                    outbound_times=outbound_times,
-                    return_times=return_times,
-                    arrival_id=eff_arrival,
-                    jpy_to_krw_rate=fx_rate,
-                    force_refresh=force_refresh,
-                    mock=mock,
-                    max_price_krw=max_flight_price_krw,
-                    max_offers=5,
-                )
-                if live_called:
-                    calls_made += 1
-                win_summary.flight_deeplinks = f_res.deeplinks
-                if f_res.cheapest_offer:
-                    co = f_res.cheapest_offer
-                    win_summary.flight_price_krw = co.price_krw
-                    win_summary.flight_price_jpy = co.price_jpy
-                    win_summary.flight_airline = ", ".join(co.airlines) if co.airlines else None
-                    win_summary.flight_stops = co.stops
-                    win_summary.flight_duration_min = co.total_duration_min
-                elif f_res.lowest_price_krw is not None:
-                    win_summary.flight_price_krw = f_res.lowest_price_krw
-                    win_summary.flight_price_jpy = f_res.lowest_price_jpy
-                if f_res.price_insights:
-                    win_summary.flight_price_level = f_res.price_insights.price_level
-            except Exception as exc:  # noqa: BLE001
-                report.notes.append(f"[{st.checkin}] 항공권 조회 오류: {exc}")
+        async with httpx.AsyncClient(timeout=25.0) as shared_client:
+            for st in stays:
+                win_summary = summaries_by_checkin[st.checkin.isoformat()]
+                try:
+                    f_res, live_called = await self.flights_provider.search_window(
+                        city=city,
+                        origin=norm_origin,
+                        outbound_date=st.checkin,
+                        return_date=st.checkout,
+                        adults=adults,
+                        nonstop_only=nonstop_only,
+                        max_stops=max_stops,
+                        outbound_times=outbound_times,
+                        return_times=return_times,
+                        arrival_id=eff_arrival,
+                        jpy_to_krw_rate=fx_rate,
+                        force_refresh=force_refresh,
+                        mock=mock,
+                        max_price_krw=max_flight_price_krw,
+                        max_offers=5,
+                        http_client=(
+                            None if self.flights_provider._client is not None else shared_client
+                        ),
+                    )
+                    if live_called:
+                        calls_made += 1
+                    win_summary.flight_deeplinks = f_res.deeplinks
+                    if f_res.cheapest_offer:
+                        co = f_res.cheapest_offer
+                        win_summary.flight_price_krw = co.price_krw
+                        win_summary.flight_price_jpy = co.price_jpy
+                        win_summary.flight_airline = ", ".join(co.airlines) if co.airlines else None
+                        win_summary.flight_stops = co.stops
+                        win_summary.flight_duration_min = co.total_duration_min
+                    elif f_res.lowest_price_krw is not None:
+                        win_summary.flight_price_krw = f_res.lowest_price_krw
+                        win_summary.flight_price_jpy = f_res.lowest_price_jpy
+                    if f_res.price_insights:
+                        win_summary.flight_price_level = f_res.price_insights.price_level
+                except Exception as exc:  # noqa: BLE001
+                    report.notes.append(f"[{st.checkin}] 항공권 조회 오류: {exc}")
 
         # 3. Execute stay search across all compared windows (single batch call to StayFinderService)
         if include_stays and self.stay_service is not None:
+            serp_prov = getattr(self.stay_service, "serpapi_provider", None)
+            before_hotel_calls = int(getattr(serp_prov, "live_http_calls", 0) or 0)
             stay_report = await self.stay_service.search_stays(
                 stay_query.model_copy(update={"dry_run": False})
             )
-            # Count actual non-cached hotel calls based on pre-run estimate
+            after_hotel_calls = int(getattr(serp_prov, "live_http_calls", 0) or 0)
             if not mock and self.settings.has_serpapi_key:
-                calls_made += hotel_calls_needed
+                # Use exact observed live HTTP call delta instead of blind pre-run estimate
+                calls_made += max(0, after_hotel_calls - before_hotel_calls)
 
             # Group confirmed & unknown stays by checkin
             confirmed_by_ci: dict[str, list[Any]] = {}
@@ -475,9 +494,19 @@ class TripPlannerService:
             if w.combined_total_krw is not None and min_combined is not None:
                 w.delta_from_cheapest_krw = w.combined_total_krw - min_combined
 
-        # Sort by combined total (then flight price, then calendar surge score)
+        # Note when confirmed_private and unknown bathroom stays are mixed across windows
+        bath_statuses_used = {
+            w.stay_bathroom_status for w in windows if w.stay_bathroom_status
+        }
+        if "confirmed_private" in bath_statuses_used and "unknown" in bath_statuses_used:
+            report.notes.append(
+                "주의: 일부 구간은 전용욕실 미확정(unknown) 숙소가 최저가로 포함되었습니다. 비교 시 stay_bathroom을 확인하세요."
+            )
+
+        # Sort by combined total (preferring confirmed_private over unknown when both exist)
         windows.sort(
             key=lambda w: (
+                0 if (not include_stays or w.stay_bathroom_status == "confirmed_private") else 1,
                 w.combined_total_krw if w.combined_total_krw is not None else 10**12,
                 w.flight_price_krw if w.flight_price_krw is not None else 10**12,
                 w.calendar_surge_score,

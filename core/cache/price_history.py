@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,13 +20,21 @@ class PriceHistoryStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS price_history (
@@ -51,7 +61,6 @@ class PriceHistoryStore:
                 ON price_history(city, cluster_id, checkin, checkout, recorded_at DESC)
                 """
             )
-            conn.commit()
 
     def annotate_and_record(
         self,
@@ -68,7 +77,7 @@ class PriceHistoryStore:
         city_key = city.strip().lower()
         annotated: list[MergedStay] = []
 
-        with self._connect() as conn:
+        with self._connection() as conn:
             for stay in stays:
                 ci = stay.checkin.isoformat()
                 co = stay.checkout.isoformat()
@@ -125,7 +134,6 @@ class PriceHistoryStore:
                         }
                     )
                 )
-            conn.commit()
 
         return annotated
 
@@ -149,7 +157,7 @@ class PriceHistoryStore:
             params.append(checkin.strip())
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT *

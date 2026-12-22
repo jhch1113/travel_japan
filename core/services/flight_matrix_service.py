@@ -12,10 +12,14 @@ Why this exists:
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from core.cache.sqlite_cache import SQLiteCache
 from core.config import AppSettings
@@ -126,10 +130,29 @@ class FlightMatrixService:
         return self.matrix_dir / f"{safe_id}.json"
 
     def load_matrix(self, matrix_id_or_path: str) -> FlightMatrixSnapshot:
-        """Load a saved flight matrix JSON by ID or file path."""
-        candidate = Path(matrix_id_or_path)
-        if not candidate.exists():
-            candidate = self._snapshot_path(matrix_id_or_path)
+        """Load a saved flight matrix JSON strictly confined to `self.matrix_dir`."""
+        base_dir = self.matrix_dir.resolve()
+        raw_input = str(matrix_id_or_path or "").strip()
+        if not raw_input:
+            raise ValueError("matrix_id는 비어 있을 수 없습니다.")
+
+        p = Path(raw_input)
+        # Allow direct file path ONLY if it resolves inside `self.matrix_dir`
+        if p.is_absolute() or "/" in raw_input or "\\" in raw_input:
+            candidate = p.resolve()
+            try:
+                candidate.relative_to(base_dir)
+            except ValueError as exc:
+                raise ValueError(
+                    f"허용되지 않은 매트릭스 경로입니다(저장 디렉터리 외부 접근 차단): {raw_input}"
+                ) from exc
+        else:
+            candidate = self._snapshot_path(raw_input).resolve()
+            try:
+                candidate.relative_to(base_dir)
+            except ValueError as exc:
+                raise ValueError(f"유효하지 않은 matrix_id입니다: {raw_input}") from exc
+
         if not candidate.exists():
             raise FileNotFoundError(
                 f"저장된 항공권 매트릭스 JSON을 찾을 수 없습니다: {matrix_id_or_path}"
@@ -171,12 +194,23 @@ class FlightMatrixService:
         self.matrix_dir.mkdir(parents=True, exist_ok=True)
         path = self._snapshot_path(snapshot.matrix_id)
         snapshot.json_path = str(path)
-        # Compact JSON (excludes None to minimize file size & token overhead)
+        # Atomic write (excludes None to minimize file size & token overhead)
         payload = snapshot.model_dump(mode="json", exclude_none=True)
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.matrix_dir), prefix=f".{path.stem}_", suffix=".tmp"
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return path
 
     async def build_matrix(
@@ -319,79 +353,96 @@ class FlightMatrixService:
         calls_made = 0
         price_changes: list[dict[str, object]] = []
 
-        # 1. Fetch outbound days
-        for d in out_dates:
-            day_snap, live = await self.flights_provider.search_oneway_day(
-                direction="outbound",
-                origin=norm_origin,
-                arrival_id=eff_dest,
-                flight_date=d,
-                adults=adults,
-                nonstop_only=nonstop_only,
-                max_stops=max_stops,
-                outbound_times=outbound_times,
-                jpy_to_krw_rate=fx_rate,
-                force_refresh=force_refresh,
-                mock=mock,
-                max_offers=max_offers_per_day,
-            )
-            if live:
-                calls_made += 1
-            iso = d.isoformat()
-            if prior_snap and iso in prior_snap.outbound_days:
-                prev = prior_snap.outbound_days[iso].lowest_price_krw
-                day_snap.previous_lowest_krw = prev
-                if prev is not None and day_snap.lowest_price_krw is not None:
-                    delta = day_snap.lowest_price_krw - prev
-                    day_snap.price_delta_krw = delta
-                    if delta != 0:
-                        price_changes.append(
-                            {
-                                "direction": "outbound",
-                                "date": iso,
-                                "previous_krw": prev,
-                                "current_krw": day_snap.lowest_price_krw,
-                                "delta_krw": delta,
-                            }
-                        )
-            snapshot.outbound_days[iso] = day_snap
+        def _apply_diff(
+            direction: str,
+            iso: str,
+            day_snap: FlightMatrixDaySnapshot,
+            prior_bucket: dict[str, FlightMatrixDaySnapshot],
+        ) -> None:
+            prior_day = prior_bucket.get(iso)
+            if prior_day is None:
+                return
+            prev = prior_day.lowest_price_krw
+            curr = day_snap.lowest_price_krw
+            if prev == curr:
+                # Preserve prior real delta when refreshed price is unchanged
+                day_snap.previous_lowest_krw = prior_day.previous_lowest_krw or prev
+                day_snap.price_delta_krw = prior_day.price_delta_krw
+                return
+            day_snap.previous_lowest_krw = prev
+            if prev is not None and curr is not None:
+                delta = curr - prev
+                day_snap.price_delta_krw = delta
+                price_changes.append(
+                    {
+                        "direction": direction,
+                        "date": iso,
+                        "previous_krw": prev,
+                        "current_krw": curr,
+                        "delta_krw": delta,
+                    }
+                )
+            else:
+                # Track availability transitions (None -> priced or priced -> sold out)
+                price_changes.append(
+                    {
+                        "direction": direction,
+                        "date": iso,
+                        "previous_krw": prev,
+                        "current_krw": curr,
+                        "event": "appeared" if curr is not None else "unavailable",
+                    }
+                )
 
-        # 2. Fetch return days
-        for d in ret_dates:
-            day_snap, live = await self.flights_provider.search_oneway_day(
-                direction="return",
-                origin=eff_dest,
-                arrival_id=norm_origin,
-                flight_date=d,
-                adults=adults,
-                nonstop_only=nonstop_only,
-                max_stops=max_stops,
-                outbound_times=return_times,
-                jpy_to_krw_rate=fx_rate,
-                force_refresh=force_refresh,
-                mock=mock,
-                max_offers=max_offers_per_day,
-            )
-            if live:
-                calls_made += 1
-            iso = d.isoformat()
-            if prior_snap and iso in prior_snap.return_days:
-                prev = prior_snap.return_days[iso].lowest_price_krw
-                day_snap.previous_lowest_krw = prev
-                if prev is not None and day_snap.lowest_price_krw is not None:
-                    delta = day_snap.lowest_price_krw - prev
-                    day_snap.price_delta_krw = delta
-                    if delta != 0:
-                        price_changes.append(
-                            {
-                                "direction": "return",
-                                "date": iso,
-                                "previous_krw": prev,
-                                "current_krw": day_snap.lowest_price_krw,
-                                "delta_krw": delta,
-                            }
-                        )
-            snapshot.return_days[iso] = day_snap
+        # Reuse one AsyncClient (keep-alive TLS session) across all outbound + return days
+        async with httpx.AsyncClient(timeout=25.0) as shared_client:
+            # 1. Fetch outbound days
+            for d in out_dates:
+                day_snap, live = await self.flights_provider.search_oneway_day(
+                    direction="outbound",
+                    origin=norm_origin,
+                    arrival_id=eff_dest,
+                    flight_date=d,
+                    adults=adults,
+                    nonstop_only=nonstop_only,
+                    max_stops=max_stops,
+                    outbound_times=outbound_times,
+                    jpy_to_krw_rate=fx_rate,
+                    force_refresh=force_refresh,
+                    mock=mock,
+                    max_offers=max_offers_per_day,
+                    http_client=None if self.flights_provider._client is not None else shared_client,
+                )
+                if live:
+                    calls_made += 1
+                iso = d.isoformat()
+                if prior_snap:
+                    _apply_diff("outbound", iso, day_snap, prior_snap.outbound_days)
+                snapshot.outbound_days[iso] = day_snap
+
+            # 2. Fetch return days
+            for d in ret_dates:
+                day_snap, live = await self.flights_provider.search_oneway_day(
+                    direction="return",
+                    origin=eff_dest,
+                    arrival_id=norm_origin,
+                    flight_date=d,
+                    adults=adults,
+                    nonstop_only=nonstop_only,
+                    max_stops=max_stops,
+                    outbound_times=return_times,
+                    jpy_to_krw_rate=fx_rate,
+                    force_refresh=force_refresh,
+                    mock=mock,
+                    max_offers=max_offers_per_day,
+                    http_client=None if self.flights_provider._client is not None else shared_client,
+                )
+                if live:
+                    calls_made += 1
+                iso = d.isoformat()
+                if prior_snap:
+                    _apply_diff("return", iso, day_snap, prior_snap.return_days)
+                snapshot.return_days[iso] = day_snap
 
         snapshot.serpapi_calls_made = calls_made
         snapshot.price_changes = price_changes

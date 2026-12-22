@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -65,13 +67,21 @@ class SQLiteCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS http_cache (
@@ -89,12 +99,11 @@ class SQLiteCache:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_http_cache_exp ON http_cache(expires_at)"
             )
-            conn.commit()
 
     def get(self, cache_key: str, *, now: float | None = None) -> Any | None:
         """Return deserialized JSON payload if key exists and is not expired."""
         ts = time.time() if now is None else now
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 "SELECT payload_json, expires_at FROM http_cache WHERE cache_key = ?",
                 (cache_key,),
@@ -103,14 +112,13 @@ class SQLiteCache:
                 return None
             if float(row["expires_at"]) <= ts:
                 conn.execute("DELETE FROM http_cache WHERE cache_key = ?", (cache_key,))
-                conn.commit()
                 return None
             return json.loads(row["payload_json"])
 
     def has_valid(self, cache_key: str, *, now: float | None = None) -> bool:
         """Check whether a valid unexpired cache entry exists without deserializing."""
         ts = time.time() if now is None else now
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 "SELECT 1 FROM http_cache WHERE cache_key = ? AND expires_at > ?",
                 (cache_key, ts),
@@ -132,7 +140,7 @@ class SQLiteCache:
         ts = time.time() if now is None else now
         expires_at = ts + ttl_seconds
         serialized = json.dumps(payload, ensure_ascii=False, default=str)
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO http_cache (cache_key, namespace, payload_json, created_at, expires_at)
@@ -145,24 +153,29 @@ class SQLiteCache:
                 """,
                 (cache_key, namespace, serialized, ts, expires_at),
             )
-            conn.commit()
+
+    def prune_expired(self, *, now: float | None = None) -> int:
+        """Delete expired cache entries in bulk and return removed row count."""
+        ts = time.time() if now is None else now
+        with self._connection() as conn:
+            cur = conn.execute("DELETE FROM http_cache WHERE expires_at <= ?", (ts,))
+            return cur.rowcount
 
     def clear(self, namespace: str | None = None) -> int:
         """Delete cached entries (all or for a specific namespace). Returns deleted count."""
-        with self._connect() as conn:
+        with self._connection() as conn:
             if namespace:
                 cur = conn.execute(
                     "DELETE FROM http_cache WHERE namespace = ?", (namespace,)
                 )
             else:
                 cur = conn.execute("DELETE FROM http_cache")
-            conn.commit()
             return cur.rowcount
 
     def stats(self, *, now: float | None = None) -> dict[str, Any]:
         """Return counts of active and expired entries grouped by namespace."""
         ts = time.time() if now is None else now
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT

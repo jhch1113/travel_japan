@@ -8,7 +8,7 @@ import unicodedata
 from difflib import SequenceMatcher
 
 from core.enrichers.transit import haversine_distance_m
-from core.models.offer import BathroomStatus, LocationPrecision, PlatformOffer
+from core.models.offer import LocationPrecision, PlatformOffer
 from core.models.query import LocationFilter, SearchQuery, SortBy
 from core.models.result import MergedStay, NearbySummary
 
@@ -184,12 +184,9 @@ def merge_offers_into_stays(
             ]
         canonical_name_ja = ja_names[0] if ja_names else None
 
-        # Merge bathroom status conservatively: if any matched offer confirmed private bath on a private room, use best offer's status
+        # Keep bathroom status conservative: NEVER promote a cheaper UNKNOWN offer to
+        # CONFIRMED_PRIVATE just because a more expensive offer in the cluster had it.
         bath_status = best.bathroom_status
-        if bath_status == BathroomStatus.UNKNOWN and any(
-            o.bathroom_status == BathroomStatus.CONFIRMED_PRIVATE for o in deduped_offers
-        ):
-            bath_status = BathroomStatus.CONFIRMED_PRIVATE
 
         # Pick richest NearbySummary (prefer overpass_enriched=True)
         nearby_candidates = [
