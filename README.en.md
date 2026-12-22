@@ -3,7 +3,7 @@
 # Japan StayFinder (`stayfinder`)
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
 [![MCP: 12 Tools](https://img.shields.io/badge/MCP-12%20tools%20(stdio)-purple.svg)](interfaces/mcp_server.py)
 [![uv](https://img.shields.io/badge/package%20manager-uv-DE5FE9.svg)](https://docs.astral.sh/uv/)
 
@@ -225,4 +225,4 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE). (Copyright (c) 2026 jhch — Noncommercial use only; commercial use is prohibited.)
