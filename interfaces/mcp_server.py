@@ -37,11 +37,55 @@ from interfaces.web_api_stub import create_configured_service
 mcp = _MCPServerClass(
     "japan-stayfinder",
     instructions=(
-        "일본 여행 숙소·항공권 통합 최저가 검색·비교 MCP 서버입니다. "
-        "독실·객실 내 전용 욕실·역 도보·편의점 조건을 검증하며 라쿠텐·부킹·아고다·호텔스·에어비앤비 숙소, "
-        "에어비앤비 상세 검증(전용욕실/역 도보/호스트/후기), Google Flights 항공권, "
-        "그리고 날짜 구간별 항공+숙소 합산 총액 비교를 지원합니다."
+        "일본 숙소·항공권 통합 검색 MCP. 전용욕실·역 도보 조건 검증, "
+        "에어비앤비 상세 검증, 편도 항공 매트릭스, 라쿠텐 글로벌 검색 지원."
     ),
+)
+
+_TOKYO_SUBURB_KEYWORDS: tuple[str, ...] = (
+    "hachioji",
+    "machida",
+    "tachikawa",
+    "ome",
+    "fuchu",
+    "chofu",
+    "hino",
+    "tama",
+    "kokubunji",
+    "kunitachi",
+    "nishitokyo",
+    "higashimurayama",
+    "musashino",
+    "mitaka",
+    "akishima",
+    "fussa",
+    "hamura",
+    "inagi",
+    "kiyose",
+    "kodaira",
+    "koganei",
+    "komae",
+    "higashikurume",
+    "higashiyamato",
+    "musashimurayama",
+    "okutama",
+    "hinohara",
+    "narita",
+    "chiba",
+    "saitama",
+    "yokohama",
+    "kawasaki",
+    "하치오지",
+    "마치다",
+    "타치카와",
+    "오메",
+    "후추",
+    "조후",
+    "히노",
+    "나리타",
+    "사이타마",
+    "요코하마",
+    "가와사키",
 )
 
 
@@ -185,17 +229,18 @@ def _compact_stay(stay: Any) -> dict[str, Any]:
     return _strip_none(
         {
             "name": stay.canonical_name,
-            "name_ja": stay.canonical_name_ja,
-            "checkin": stay.checkin.isoformat(),
-            "checkout": stay.checkout.isoformat(),
-            "nights": stay.nights,
+            "name_ja": (
+                stay.canonical_name_ja
+                if stay.canonical_name_ja and stay.canonical_name_ja != stay.canonical_name
+                else None
+            ),
+            "dates": f"{stay.checkin.isoformat()}~{stay.checkout.isoformat()}({stay.nights}N)",
             "area": stay.area_name,
             "rating": stay.rating,
             "bathroom": stay.bathroom_status.value,
             "best_provider": stay.best_provider.value,
             "total_jpy": stay.best_total_jpy,
             "total_krw": stay.best_total_krw,
-            "per_night_jpy": stay.best_per_night_jpy,
             "per_night_krw": stay.best_per_night_krw,
             "price_change_jpy": stay.price_change_jpy,
             "platform_prices_jpy": platform_prices if len(platform_prices) > 1 else None,
@@ -377,11 +422,12 @@ async def search_stays(
     dry_run: bool = False,
     force_refresh: bool = False,
     mock: bool = False,
-    max_results: int = 8,
+    max_results: int = 6,
+    include_unknown: bool = False,
     include_markdown: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """조건(독실, 전용 욕실, 도미토리·게스트하우스 제외, 평점/예산, 역 도보 10분, 편의점/마트 400m)을 만족하는 일본 숙소 실질 최저가를 검색·비교합니다. 기본값은 토큰 절약형 슬림 JSON을 반환합니다(원본 전체가 필요하면 verbose=True)."""
+    """전용욕실·예산·평점·역 도보 조건으로 숙소 최저가 검색 (기본 슬림 JSON)."""
     query = _build_query(
         preset_path=preset_path,
         city=city,
@@ -409,11 +455,15 @@ async def search_stays(
     safe_limit = max(1, max_results)
 
     shown_rec = report.recommended_stays[:safe_limit]
-    shown_unk = report.review_unknown_bathroom_stays[:5]
+    show_unknown = include_unknown or verbose or len(shown_rec) == 0
+    unknown_cap = 5 if verbose else 3
+    shown_unk = (
+        report.review_unknown_bathroom_stays[:unknown_cap] if show_unknown else []
+    )
 
     if include_markdown:
         summary_md = render_markdown_report(
-            report, max_stays=safe_limit, max_unknown_stays=5
+            report, max_stays=safe_limit, max_unknown_stays=unknown_cap
         )
     else:
         summary_md = (
@@ -422,6 +472,12 @@ async def search_stays(
             f"(전용욕실 미확정 {len(report.review_unknown_bathroom_stays)}건, "
             f"환율 1 JPY={report.query.jpy_to_krw_rate} KRW)"
         )
+
+    statuses_out = [
+        _strip_none(s.model_dump())
+        for s in report.provider_statuses
+        if verbose or not (s.status == "skipped" and s.offers_count == 0)
+    ]
 
     return _strip_none(
         {
@@ -435,9 +491,7 @@ async def search_stays(
                 if (report.dry_run_estimate and (dry_run or verbose))
                 else None
             ),
-            "provider_statuses": [
-                _strip_none(s.model_dump()) for s in report.provider_statuses
-            ],
+            "provider_statuses": statuses_out,
             "top_stays": [
                 s.model_dump(mode="json") if verbose else _compact_stay(s)
                 for s in shown_rec
@@ -445,7 +499,9 @@ async def search_stays(
             "review_unknown_stays": [
                 s.model_dump(mode="json") if verbose else _compact_stay(s)
                 for s in shown_unk
-            ],
+            ]
+            if show_unknown
+            else None,
         }
     )
 
@@ -460,7 +516,7 @@ async def recommend_cheapest_dates(
     smart_top_k_windows: int | None = None,
     mock: bool = False,
 ) -> dict[str, Any]:
-    """일본 공휴일 달력(성인의 날 연휴, 연말연시 등)과 라쿠텐 시세를 결합해 날짜 범위 내 가장 저렴한 숙박 구간을 추천합니다."""
+    """일본 공휴일 달력과 라쿠텐 시세 기반 최저가 숙박 구간 추천."""
     query = _build_query(
         preset_path=preset_path,
         city=city,
@@ -491,7 +547,7 @@ async def get_filtered_deeplinks(
     nights: int = 4,
     adults: int = 1,
 ) -> dict[str, Any]:
-    """5개 플랫폼(라쿠텐, 부킹닷컴, 아고다, 호텔스닷컴, 에어비앤비 집전체+전용욕실)의 필터가 적용된 검색 딥링크를 생성합니다."""
+    """5개 숙소 플랫폼의 필터 적용 검색 딥링크 생성."""
     try:
         ci = date.fromisoformat(checkin)
     except ValueError as exc:
@@ -529,23 +585,50 @@ async def get_filtered_deeplinks(
 @mcp.tool()
 async def verify_top_candidates_logged_in(
     preset_path: str | None = "presets/tokyo_2027_jan.yaml",
+    city: str | None = None,
+    range_start: str | None = None,
+    range_end: str | None = None,
+    nights: int | None = None,
+    adults: int | None = None,
+    max_per_night_krw: int | None = None,
     top_n: int = 5,
+    dry_run: bool = False,
     mock: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """[local_personal 전용] 1차 탐색 상위 N개 후보를 내 로그인 Chrome 세션으로 열어 회원 할인가(Genius/VIP 등)를 재확인합니다."""
+    """[local_personal 전용] 상위 N개 후보 로그인 회원가 재확인 (dry_run 지원)."""
     if top_n < 1 or top_n > 20:
         raise ValueError(f"top_n은 1~20 사이 정수여야 합니다 (입력값: {top_n}).")
 
     # First run Stage 1 public_api search (cached) to obtain top candidates, then run Stage 2 verification
     stage1_query = _build_query(
         preset_path=preset_path,
+        city=city,
+        range_start=range_start,
+        range_end=range_end,
+        nights=nights,
+        adults=adults,
+        max_per_night_krw=max_per_night_krw,
         mode=ExecutionMode.PUBLIC_API.value,
         verify_top_n=top_n,
+        dry_run=dry_run,
         mock=mock,
     )
     service = create_configured_service(allow_interactive_cli_prompt=False)
     base_report = await service.search_stays(stage1_query)
+
+    if dry_run:
+        return _strip_none(
+            {
+                "dry_run": True,
+                "stage1_dry_run_estimate": (
+                    base_report.dry_run_estimate.model_dump()
+                    if base_report.dry_run_estimate
+                    else None
+                ),
+                "note": "dry_run=True이므로 Stage-1 API 호출 및 Chrome 로그인 검증을 실행하지 않았습니다.",
+            }
+        )
 
     verify_query = stage1_query.model_copy(
         update={"mode": ExecutionMode.LOCAL_PERSONAL, "verify_top_n": top_n}
@@ -570,10 +653,10 @@ async def get_price_history(
     checkin: str | None = None,
     max_per_night_krw: int | None = None,
     only_drops: bool = False,
-    limit: int = 20,
+    limit: int = 10,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """SQLite에 누적 기록된 숙소 가격 히스토리와 직전 조회 대비 가격 하락 내역을 반환합니다 (기본 슬림 JSON)."""
+    """SQLite 누적 숙소 가격 히스토리·하락 내역 조회 (기본 슬림 JSON)."""
     settings = get_settings()
     store = PriceHistoryStore(settings.cache_db_path)
     items = store.query_latest_summary(
@@ -618,7 +701,7 @@ async def inspect_airbnb_listings(
     force_refresh: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """[local_personal 전용] 에어비앤비 상위 후보(최대 5개) 상세 페이지를 로그인된 Chrome으로 열어 전용욕실 여부, 역 도보 설명, 호스트/슈퍼호스트, 평점·후기 요약, 총액을 정밀 추출합니다. 정적 정보(14일)·가격(6시간) 분리 JSON 캐시가 유효하면 Chrome 없이 즉시 반환하고 직전 대비 가격 변동을 보고합니다."""
+    """[local_personal 전용] 에어비앤비 상세(최대 5개) 전용욕실·역·후기 검증 (14일/6시간 캐시)."""
     if not room_ids:
         raise ValueError("room_ids는 최소 1개 이상 지정해야 합니다.")
     try:
@@ -695,7 +778,7 @@ async def query_cached_airbnb(
     limit: int = 15,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """[Chrome·API 0회 · 초저토큰] 로컬에 축적된 에어비앤비 정적 메타데이터(욕실·역·좌표·후기) + 가격 스냅샷 JSON을 조인해 일정·예산·평점·지역·가격하락 조건으로 즉시 필터링합니다."""
+    """[Chrome·API 0회] 로컬 캐시 에어비앤비 메타·가격 스냅샷 즉시 필터링."""
     settings = get_settings()
     store = AirbnbMetadataStore(settings.cache_db_path.parent / "airbnb")
     rows = store.query_cached_rooms(
@@ -741,7 +824,7 @@ async def search_flights(
     include_all_deeplinks: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """Google Flights(SerpApi)로 날짜 범위 내 N박 왕복 항공권 최저가와 4대 항공권 플랫폼(Google Flights·네이버항공·스카이스캐너·트립닷컴) 딥링크를 조회합니다. 기본값 dry_run=True로 예상 SerpApi 호출 수를 먼저 확인합니다."""
+    """Google Flights 왕복 최저가·딥링크 조회 (기본 dry_run=True)."""
     try:
         rs = date.fromisoformat(range_start)
         re_d = date.fromisoformat(range_end)
@@ -809,7 +892,7 @@ async def compare_trip_windows(
     include_all_deeplinks: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """날짜 범위 내 모든 N박 슬라이딩 구간의 [왕복 항공권 최저가 + 조건충족 숙소 N박 최저가 = 합산 총 여행경비]를 한 번에 비교·정렬합니다. 기본값 dry_run=True로 예상 SerpApi 호출 수(항공+숙소)를 먼저 확인합니다."""
+    """날짜 구간별 항공+숙소 합산 총액 비교 (매트릭스 캐시 재사용, 기본 dry_run=True)."""
     try:
         rs = date.fromisoformat(range_start)
         re_d = date.fromisoformat(range_end)
@@ -888,36 +971,45 @@ def _compact_matrix_report(
             "snapshot": snap.model_dump(mode="json", exclude_none=True),
             "top_combinations": [p.model_dump(mode="json") for p in pairs],
         }
-    out_summary = {
-        d: _strip_none(
-            {
-                "status": day.status,
-                "lowest_krw": day.lowest_price_krw,
-                "delta_krw": day.price_delta_krw if day.price_delta_krw else None,
-                "top": (
-                    f"{day.offers[0].airline} {day.offers[0].dep_time}->{day.offers[0].arr_time}"
-                    if day.offers
-                    else None
-                ),
-            }
-        )
-        for d, day in sorted(snap.outbound_days.items())
-    }
-    ret_summary = {
-        d: _strip_none(
-            {
-                "status": day.status,
-                "lowest_krw": day.lowest_price_krw,
-                "delta_krw": day.price_delta_krw if day.price_delta_krw else None,
-                "top": (
-                    f"{day.offers[0].airline} {day.offers[0].dep_time}->{day.offers[0].arr_time}"
-                    if day.offers
-                    else None
-                ),
-            }
-        )
-        for d, day in sorted(snap.return_days.items())
-    }
+    include_days = bool(snap.dry_run)
+    out_summary = (
+        {
+            d: _strip_none(
+                {
+                    "status": day.status,
+                    "lowest_krw": day.lowest_price_krw,
+                    "delta_krw": day.price_delta_krw if day.price_delta_krw else None,
+                    "top": (
+                        f"{day.offers[0].airline} {day.offers[0].dep_time}->{day.offers[0].arr_time}"
+                        if day.offers
+                        else None
+                    ),
+                }
+            )
+            for d, day in sorted(snap.outbound_days.items())
+        }
+        if include_days
+        else None
+    )
+    ret_summary = (
+        {
+            d: _strip_none(
+                {
+                    "status": day.status,
+                    "lowest_krw": day.lowest_price_krw,
+                    "delta_krw": day.price_delta_krw if day.price_delta_krw else None,
+                    "top": (
+                        f"{day.offers[0].airline} {day.offers[0].dep_time}->{day.offers[0].arr_time}"
+                        if day.offers
+                        else None
+                    ),
+                }
+            )
+            for d, day in sorted(snap.return_days.items())
+        }
+        if include_days
+        else None
+    )
     return _strip_none(
         {
             "matrix_id": snap.matrix_id,
@@ -933,7 +1025,6 @@ def _compact_matrix_report(
                 "cache_hits": snap.serpapi_cache_hits,
                 "made": snap.serpapi_calls_made,
             },
-            "json_path": snap.json_path,
             "price_changes": snap.price_changes or None,
             "outbound_days": out_summary,
             "return_days": ret_summary,
@@ -964,7 +1055,7 @@ async def build_flight_matrix(
     mock: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """출발일·귀국일 편도(type=2)를 분리 조회해 지정 시간대만 경량 JSON으로 저장하고, 모든 N박 왕복 조합과 직전 대비 가격 변동(diff)을 로컬 계산합니다. 기본값 dry_run=True로 예상 SerpApi 호출 수(O(M+N))를 먼저 확인합니다."""
+    """편도(O(M+N)) 분리 조회 후 JSON 매트릭스 저장·가격변동 비교 (기본 dry_run=True)."""
     try:
         rs = date.fromisoformat(range_start)
         re_d = date.fromisoformat(range_end)
@@ -1013,7 +1104,7 @@ async def query_flight_matrix(
     exclude_return_dates: list[str] | None = None,
     top_k: int = 10,
 ) -> dict[str, Any]:
-    """[API 호출 0회 · 초저토큰] 로컬에 저장된 편도 항공권 매트릭스 JSON에서 박수·예산·항공사·제외날짜 조건으로 왕복 조합을 즉시 필터링·정렬합니다. matrix_id 생략 시 가장 최근 저장된 매트릭스를 사용하거나 목록을 반환합니다."""
+    """[API 0회] 저장된 편도 항공 매트릭스 JSON 로컬 필터링·정렬."""
     settings = get_settings()
     cache = SQLiteCache(settings.cache_db_path)
     svc = FlightMatrixService(settings, cache)
@@ -1057,14 +1148,17 @@ async def search_rakuten_global(
     adults: int = 1,
     min_rating: float | None = 7.0,
     max_per_night_krw: int | None = None,
+    area_include: list[str] | None = None,
+    exclude_suburbs: bool = False,
     max_pages: int = 3,
     confirmed_private_only: bool = True,
     exclude_guesthouses: bool = True,
     use_live_fx: bool = True,
     force_refresh: bool = False,
-    limit: int = 15,
+    limit: int = 8,
+    verbose: bool = False,
 ) -> dict[str, Any]:
-    """[local_personal 전용 · SerpApi 0회] 일본 개발자 API 지역락을 피해 한국에서 정상 접속되는 글로벌 라쿠텐 트래블(travel.rakuten.com/kor/ko-kr/)에서 총액(KRW)·전용욕실('욕실 및 화장실 있음')·역 도보·평점·쿠폰을 수집합니다. SQLite 6시간 캐시 지원."""
+    """[local_personal 전용 · SerpApi 0회] 글로벌 라쿠텐 트래블 숙소 검색 (6시간 캐시, 권역 필터 지원)."""
     try:
         ci = date.fromisoformat(checkin)
         co = date.fromisoformat(checkout)
@@ -1100,6 +1194,8 @@ async def search_rakuten_global(
         q, stay, max_pages=max(1, min(max_pages, 5)), force_refresh=force_refresh
     )
 
+    area_tokens = [t.strip().lower() for t in (area_include or []) if t and t.strip()]
+    city_low = city.lower()
     filtered = []
     for off in offers:
         if exclude_guesthouses and not off.is_private_room:
@@ -1112,15 +1208,29 @@ async def search_rakuten_global(
             continue
         if max_per_night_krw is not None and off.price.per_night_krw > max_per_night_krw:
             continue
+        if exclude_suburbs or area_tokens:
+            haystack = (
+                f"{off.area_name or ''} {off.raw_name or ''} {off.parsed_station_name or ''}"
+            ).lower()
+            if exclude_suburbs and city_low == "tokyo":
+                if any(kw in haystack for kw in _TOKYO_SUBURB_KEYWORDS):
+                    continue
+            if area_tokens and not any(tok in haystack for tok in area_tokens):
+                continue
         filtered.append(off)
 
     filtered.sort(key=lambda o: o.price.total_price_krw)
     shown = filtered[: max(1, min(limit, 30))]
+    all_cached = bool(shown) and all(o.from_cache for o in shown)
+    any_cached = any(o.from_cache for o in shown)
     return _strip_none(
         {
-            "city": city.lower(),
+            "city": city_low,
             "dates": f"{ci.isoformat()}~{co.isoformat()}",
             "nights": nights,
+            "fx_rate": round(fx_rate, 4),
+            "bath_filter": "confirmed_private" if confirmed_private_only else None,
+            "from_cache": True if all_cached else (any_cached or None),
             "serpapi_calls_made": 0,
             "raw_count": len(offers),
             "filtered_count": len(filtered),
@@ -1131,13 +1241,19 @@ async def search_rakuten_global(
                         "area": o.area_name,
                         "total_krw": o.price.total_price_krw,
                         "per_night_krw": o.price.per_night_krw,
-                        "total_jpy": o.price.total_price_jpy,
+                        "total_jpy": o.price.total_price_jpy if verbose else None,
                         "rating_10": o.rating,
                         "reviews": o.review_count,
-                        "bath": o.bathroom_status.value,
+                        "bath": (
+                            o.bathroom_status.value
+                            if (verbose or not confirmed_private_only)
+                            else None
+                        ),
                         "station": o.parsed_station_name,
                         "walk_min": o.parsed_station_walk_minutes,
-                        "from_cache": True if o.from_cache else None,
+                        "from_cache": (
+                            True if (verbose and o.from_cache) else None
+                        ),
                         "url": o.deeplink_url,
                     }
                 )

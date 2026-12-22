@@ -34,6 +34,7 @@ from core.providers.serpapi_flights import (
     normalize_origin_code,
     resolve_arrival_meta,
 )
+from core.services.flight_matrix_service import FlightMatrixService
 from core.services.search_service import StaySearchService
 
 
@@ -46,11 +47,100 @@ class TripPlannerService:
         cache: SQLiteCache,
         flights_provider: SerpApiFlightsProvider | None = None,
         stay_service: StaySearchService | None = None,
+        matrix_service: FlightMatrixService | None = None,
     ) -> None:
         self.settings = settings
         self.cache = cache
         self.flights_provider = flights_provider or SerpApiFlightsProvider(settings, cache)
         self.stay_service = stay_service
+        self.matrix_service = matrix_service or FlightMatrixService(
+            settings, cache, flights_provider=self.flights_provider
+        )
+
+    def _lookup_matrix_window_flights(
+        self,
+        *,
+        origin: str,
+        destination: str,
+        adults: int,
+        nonstop_only: bool,
+        outbound_times: str | None,
+        return_times: str | None,
+        max_flight_price_krw: int | None,
+        stays: list[DateStay],
+    ) -> dict[str, dict[str, Any]]:
+        """Reuse saved one-way flight matrix snapshots for exact matching windows (0 API calls)."""
+        matched: dict[str, dict[str, Any]] = {}
+        try:
+            saved_list = self.matrix_service.list_matrices()
+        except Exception:  # noqa: BLE001
+            return matched
+
+        req_out_t = outbound_times or None
+        req_ret_t = return_times or None
+        for entry in saved_list:
+            mid = entry.get("matrix_id")
+            if not mid:
+                continue
+            try:
+                snap = self.matrix_service.load_matrix(str(mid))
+            except Exception:  # noqa: BLE001
+                continue
+            if (
+                snap.origin != origin
+                or snap.destination != destination
+                or snap.adults != adults
+                or snap.nonstop_only != nonstop_only
+                or (snap.outbound_times or None) != req_out_t
+                or (snap.return_times or None) != req_ret_t
+            ):
+                continue
+
+            for st in stays:
+                ci_key = st.checkin.isoformat()
+                if ci_key in matched:
+                    continue
+                out_day = snap.outbound_days.get(ci_key)
+                ret_day = snap.return_days.get(st.checkout.isoformat())
+                if (
+                    out_day is None
+                    or ret_day is None
+                    or out_day.status not in {"ok", "cached"}
+                    or ret_day.status not in {"ok", "cached"}
+                    or not out_day.offers
+                    or not ret_day.offers
+                ):
+                    continue
+
+                best_pair: tuple[int, Any, Any] | None = None
+                for o_leg in out_day.offers:
+                    for r_leg in ret_day.offers:
+                        tot = o_leg.price_krw + r_leg.price_krw
+                        if max_flight_price_krw is not None and tot > max_flight_price_krw:
+                            continue
+                        if best_pair is None or tot < best_pair[0]:
+                            best_pair = (tot, o_leg, r_leg)
+
+                if best_pair is None:
+                    continue
+                tot_krw, o_leg, r_leg = best_pair
+                airlines = list(dict.fromkeys([o_leg.airline, r_leg.airline]))
+                dur_sum = (
+                    (o_leg.duration_min + r_leg.duration_min)
+                    if (o_leg.duration_min is not None and r_leg.duration_min is not None)
+                    else None
+                )
+                matched[ci_key] = {
+                    "price_krw": tot_krw,
+                    "price_jpy": o_leg.price_jpy + r_leg.price_jpy,
+                    "airline": " / ".join(airlines),
+                    "stops": 0 if nonstop_only else max(o_leg.stops, r_leg.stops),
+                    "duration_min": dur_sum,
+                    "matrix_id": snap.matrix_id,
+                }
+            if len(matched) == len(stays):
+                break
+        return matched
 
     async def _resolve_fx_rate(
         self, *, use_live_fx: bool, mock: bool, force_refresh: bool
@@ -297,11 +387,29 @@ class TripPlannerService:
             mock=mock,
         )
 
-        # 1. Quota estimation (flights + stays)
+        # 1. Quota estimation (flights + stays), reusing saved one-way matrix cache when possible
+        matrix_matches: dict[str, dict[str, Any]] = {}
+        if not force_refresh and not mock:
+            matrix_matches = self._lookup_matrix_window_flights(
+                origin=norm_origin,
+                destination=eff_arrival,
+                adults=adults,
+                nonstop_only=nonstop_only,
+                outbound_times=outbound_times,
+                return_times=return_times,
+                max_flight_price_krw=max_flight_price_krw,
+                stays=stays,
+            )
+
         flight_calls_needed = 0
         flight_cache_hits = 0
         for st in stays:
-            if mock or not self.settings.has_serpapi_key:
+            if mock:
+                continue
+            if st.checkin.isoformat() in matrix_matches:
+                flight_cache_hits += 1
+                continue
+            if not self.settings.has_serpapi_key:
                 continue
             if not force_refresh and self.flights_provider.has_cached(
                 origin=norm_origin,
@@ -382,6 +490,9 @@ class TripPlannerService:
                 stay_deeplink_urls=stay_links_dict,
             )
 
+        if matrix_matches:
+            report.notes.append("저장된 편도 항공권 매트릭스 캐시를 재사용했습니다.")
+
         if dry_run:
             report.windows = list(summaries_by_checkin.values())
             report.notes.append(
@@ -390,11 +501,20 @@ class TripPlannerService:
             )
             return report
 
-        # 2. Execute live/mock flight search per window (reuse single AsyncClient)
+        # 2. Execute live/mock flight search per window (reuse matrix cache & single AsyncClient)
         calls_made = 0
         async with httpx.AsyncClient(timeout=25.0) as shared_client:
             for st in stays:
-                win_summary = summaries_by_checkin[st.checkin.isoformat()]
+                ci_key = st.checkin.isoformat()
+                win_summary = summaries_by_checkin[ci_key]
+                m_hit = matrix_matches.get(ci_key)
+                if m_hit is not None:
+                    win_summary.flight_price_krw = m_hit["price_krw"]
+                    win_summary.flight_price_jpy = m_hit["price_jpy"]
+                    win_summary.flight_airline = m_hit["airline"]
+                    win_summary.flight_stops = m_hit["stops"]
+                    win_summary.flight_duration_min = m_hit["duration_min"]
+                    continue
                 try:
                     f_res, live_called = await self.flights_provider.search_window(
                         city=city,
