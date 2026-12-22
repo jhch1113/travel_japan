@@ -52,6 +52,7 @@ class FlightOffer(BaseModel):
     from_cache: bool = False
     ticketing_type: str = "google_roundtrip"
     deep_search: bool = False
+    departure_token: str | None = None
 
 
 class FlightPriceInsights(BaseModel):
@@ -117,6 +118,11 @@ class TripWindowSummary(BaseModel):
     flight_stops: int | None = None
     flight_duration_min: int | None = None
     flight_price_level: str | None = None
+    flight_airport: str | None = None
+    airport_transit_rt_krw: int | None = None
+    airport_transit_min: int | None = None
+    airport_transit_route: str | None = None
+    true_trip_total_krw: int | None = None
 
     # Cheapest qualifying stay summary
     stay_name: str | None = None
@@ -236,6 +242,16 @@ class UnifiedFlightFare(BaseModel):
     booking_url: str | None = None
     from_cache: bool = False
     delta_from_cheapest_krw: int = 0
+    arrival_airport: str | None = None
+    return_airport: str | None = None
+    transit_rt_krw: int = 0
+    transit_min_oneway: int | None = None
+    transit_route: str | None = None
+    baggage_addon_krw: int = 0
+    fx_fee_krw: int = 0
+    effective_total_krw: int | None = None
+    risk_tag: str | None = None  # "self_transfer" | "separate_tickets" | None
+    inferred_return_hint: str | None = None
 
 
 class FlightMatrixSnapshot(BaseModel):

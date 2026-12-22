@@ -365,6 +365,9 @@ def _compact_trip_report(report: Any, *, include_all_deeplinks: bool = False) ->
                     "stay_count_confirmed": w.stay_count_confirmed or None,
                     "stay_count_unknown": w.stay_count_unknown or None,
                     "combined_total_krw": w.combined_total_krw,
+                    "transit_krw": w.airport_transit_rt_krw,
+                    "transit_min": w.airport_transit_min,
+                    "true_total_krw": w.true_trip_total_krw,
                     "delta_from_cheapest_krw": w.delta_from_cheapest_krw,
                     "flight_deeplinks": (
                         {dl.platform: dl.url for dl in w.flight_deeplinks}
@@ -971,15 +974,27 @@ def _compact_unified_fare(fare: Any) -> dict[str, Any]:
             "dates": f"{fare.outbound_date.isoformat()}~{fare.return_date.isoformat()}",
             "nights": fare.nights,
             "krw": fare.total_price_krw,
+            "eff_krw": (
+                fare.effective_total_krw
+                if (fare.effective_total_krw is not None and fare.effective_total_krw != fare.total_price_krw)
+                else None
+            ),
+            "transit_krw": fare.transit_rt_krw or None,
+            "transit_min": fare.transit_min_oneway,
+            "transit_route": fare.transit_route,
+            "bag_krw": fare.baggage_addon_krw or None,
+            "fx_fee_krw": fare.fx_fee_krw or None,
             "delta_krw": fare.delta_from_cheapest_krw or None,
             "type": fare.ticketing_type,
             "site": fare.source_site,
             "pay": fare.payment_condition,
             "pay_note": fare.payment_note,
             "baggage": fare.baggage_note,
+            "risk": fare.risk_tag,
             "airlines": fare.airlines or None,
             "out": fare.outbound_summary or None,
             "ret": fare.return_summary,
+            "ret_hint": fare.inferred_return_hint,
             "ret_detail": fare.return_detail_level if fare.return_detail_level != "exact" else None,
             "url": fare.booking_url,
         }
@@ -1165,6 +1180,10 @@ async def query_flight_matrix(
     exclude_airlines: list[str] | None = None,
     exclude_outbound_dates: list[str] | None = None,
     exclude_return_dates: list[str] | None = None,
+    target_area: str | None = None,
+    transit_mode: str = "express",
+    require_checked_baggage: bool = False,
+    include_fx_fee: bool = False,
     top_k: int = 10,
 ) -> dict[str, Any]:
     """[API 0회] 저장된 항공 매트릭스 JSON(편도+왕복+네이버) 로컬 필터링·통합 정렬."""
@@ -1204,6 +1223,10 @@ async def query_flight_matrix(
         exclude_airlines=exclude_airlines,
         exclude_outbound_dates=exclude_outbound_dates,
         exclude_return_dates=exclude_return_dates,
+        target_area=target_area,
+        transit_mode=transit_mode,
+        require_checked_baggage=require_checked_baggage,
+        include_fx_fee=include_fx_fee,
         top_k=eff_k,
     )
     return _strip_none(

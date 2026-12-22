@@ -189,7 +189,7 @@ def build_flight_deeplinks(
         + ("&nonstoponly=on" if nonstop_only else "")
     )
 
-    return [
+    links = [
         FlightDeeplink(
             platform="google_flights",
             platform_label="Google Flights",
@@ -231,6 +231,20 @@ def build_flight_deeplinks(
             filter_summary=summary,
         ),
     ]
+    if "NRT" in arr_meta["arrival_id"].split(","):
+        links.append(
+            FlightDeeplink(
+                platform="zipair",
+                platform_label="ZIPAIR 공홈",
+                outbound_date=outbound_date,
+                return_date=return_date,
+                origin=primary_origin,
+                destination="NRT",
+                url=f"https://www.zipair.net/ko?dep={primary_origin}&arr=NRT&depDate={outbound_date.isoformat()}&retDate={return_date.isoformat()}&adt={adults}",
+                filter_summary=f"{primary_origin} → NRT 왕복 · 성인 {adults}명 · LCC 공홈 직판(위탁수하물 별도)",
+            )
+        )
+    return links
 
 
 class SerpApiFlightsProvider:
@@ -826,6 +840,11 @@ def parse_google_flights_payload(
                     from_cache=from_cache,
                     ticketing_type="google_roundtrip",
                     deep_search=deep_search,
+                    departure_token=(
+                        str(item["departure_token"])
+                        if item.get("departure_token")
+                        else None
+                    ),
                 )
             )
 

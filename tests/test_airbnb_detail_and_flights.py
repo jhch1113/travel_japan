@@ -120,7 +120,7 @@ def test_build_flight_deeplinks_four_platforms() -> None:
         nonstop_only=True,
     )
     platforms = [l.platform for l in links]
-    assert platforms == ["google_flights", "naver_flights", "skyscanner", "trip_com"]
+    assert platforms == ["google_flights", "naver_flights", "skyscanner", "trip_com", "zipair"]
     naver = next(l for l in links if l.platform == "naver_flights")
     assert "SEL-TYO-20270104/TYO-SEL-20270110" in naver.url
     assert "isDirect=true" in naver.url

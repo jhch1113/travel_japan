@@ -30,6 +30,11 @@ from core.models.flight import (
     UnifiedFlightFare,
 )
 from core.browser.challenge_guard import ChallengeDetectedError
+from core.pricing.airport_transit import (
+    estimate_airport_transit,
+    extract_airports_from_summary,
+)
+from core.pricing.baggage import estimate_baggage_addon
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
 from core.providers.naver_flights_browser import NaverFlightsBrowserProvider
 from core.providers.serpapi_flights import (
@@ -783,6 +788,11 @@ class FlightMatrixService:
         exclude_airlines: list[str] | None = None,
         exclude_outbound_dates: list[str] | None = None,
         exclude_return_dates: list[str] | None = None,
+        target_area: str | None = None,
+        transit_mode: str = "express",
+        require_checked_baggage: bool = False,
+        include_fx_fee: bool = False,
+        sort_by_effective: bool = True,
         top_k: int = 10,
     ) -> dict[str, Any]:
         """Combine one-way split + round-trip (Google/Naver) fares locally with 0 API calls."""
@@ -878,19 +888,92 @@ class FlightMatrixService:
             if prev is None or f.total_price_krw < prev.total_price_krw:
                 dedup[key] = f
 
+        # Enrich each fare with airport transit, baggage add-on, FX fee, risk tag, & return hint (0 API calls)
+        enriched: list[UnifiedFlightFare] = []
+        for f in dedup.values():
+            arr_ap, ret_ap = extract_airports_from_summary(f.outbound_summary, f.return_summary)
+            if not arr_ap and snapshot.destination:
+                arr_ap = snapshot.destination.split(",")[0].strip().upper()
+            f.arrival_airport = arr_ap
+            f.return_airport = ret_ap or arr_ap
+
+            if f.ticketing_type == "oneway_split_cross":
+                f.risk_tag = "self_transfer"
+            elif f.ticketing_type == "oneway_split_same":
+                f.risk_tag = "separate_tickets"
+
+            # Infer return leg hint locally from matrix for server-filtered Google RT (0 API calls)
+            if f.ticketing_type == "google_roundtrip" and f.return_detail_level == "server_filtered":
+                ret_day = snapshot.return_days.get(f.return_date.isoformat())
+                if ret_day and ret_day.offers:
+                    al_lows = {a.strip().lower() for a in f.airlines if a.strip()}
+                    match_leg = next(
+                        (
+                            lg
+                            for lg in ret_day.offers
+                            if lg.airline.strip().lower() in al_lows
+                        ),
+                        ret_day.offers[0],
+                    )
+                    f.inferred_return_hint = (
+                        f"매트릭스 추정: {match_leg.dep_airport} {match_leg.dep_time}->"
+                        f"{match_leg.arr_airport} {match_leg.arr_time} {match_leg.airline}"
+                    )
+                    if not ret_ap and match_leg.dep_airport:
+                        f.return_airport = match_leg.dep_airport
+
+            # Checked baggage normalization
+            bag_est = estimate_baggage_addon(
+                f.airlines,
+                baggage_note=f.baggage_note,
+                require_checked_baggage=require_checked_baggage,
+            )
+            f.baggage_addon_krw = bag_est.addon_roundtrip_krw
+
+            # Airport <-> Urban Hub round-trip transit cost & one-way duration
+            if transit_mode != "none" and f.arrival_airport:
+                tr_est = estimate_airport_transit(
+                    f.arrival_airport,
+                    snapshot.city,
+                    departure_airport=f.return_airport,
+                    area_name=target_area,
+                    mode=transit_mode,
+                    jpy_to_krw_rate=snapshot.jpy_to_krw_rate,
+                )
+                if tr_est is not None:
+                    f.transit_rt_krw = tr_est.roundtrip_krw
+                    f.transit_min_oneway = tr_est.oneway_minutes
+                    f.transit_route = f"{tr_est.hub_label_ko}({tr_est.route_label})"
+
+            # Optional 1.5% foreign card FX fee on JPY-billed return leg for split one-way tickets
+            if include_fx_fee and f.ticketing_type.startswith("oneway_split"):
+                f.fx_fee_krw = int(round((f.total_price_krw * 0.5) * 0.015))
+            else:
+                f.fx_fee_krw = 0
+
+            f.effective_total_krw = (
+                f.total_price_krw + f.transit_rt_krw + f.baggage_addon_krw + f.fx_fee_krw
+            )
+            enriched.append(f)
+
+        sort_key_fn = (
+            (lambda x: x.effective_total_krw if x.effective_total_krw is not None else x.total_price_krw)
+            if sort_by_effective
+            else (lambda x: x.total_price_krw)
+        )
         sorted_fares = sorted(
-            dedup.values(),
+            enriched,
             key=lambda f: (
-                f.total_price_krw,
+                sort_key_fn(f),
                 0 if f.payment_condition == "unconditional" else 1,
                 -f.nights,
                 f.outbound_date,
             ),
         )
         if sorted_fares:
-            cheapest = sorted_fares[0].total_price_krw
+            cheapest = sort_key_fn(sorted_fares[0])
             for f in sorted_fares:
-                f.delta_from_cheapest_krw = f.total_price_krw - cheapest
+                f.delta_from_cheapest_krw = sort_key_fn(f) - cheapest
 
         best_uncond = next(
             (f for f in sorted_fares if f.payment_condition == "unconditional"), None
@@ -903,13 +986,24 @@ class FlightMatrixService:
             if f.ticketing_type not in by_type:
                 by_type[f.ticketing_type] = f
 
+        verified_keys = set(snapshot.roundtrip_fares.keys())
+        unverified_ow = [
+            p.total_price_krw
+            for p in ow_pairs
+            if f"{p.outbound_date.isoformat()}~{p.return_date.isoformat()}" not in verified_keys
+        ]
+        coverage: dict[str, Any] = {
+            "verified_roundtrip_windows": snapshot.verified_roundtrip_windows,
+            "total_possible_windows": snapshot.total_possible_windows or len(ow_pairs),
+            "unverified_windows": len(unverified_ow),
+        }
+        if unverified_ow:
+            coverage["min_unverified_ow_krw"] = min(unverified_ow)
+
         return {
             "fares": sorted_fares[: max(1, top_k)],
             "best_unconditional": best_uncond,
             "best_conditional": best_cond,
             "by_ticketing_type": by_type,
-            "coverage": {
-                "verified_roundtrip_windows": snapshot.verified_roundtrip_windows,
-                "total_possible_windows": snapshot.total_possible_windows or len(ow_pairs),
-            },
+            "coverage": coverage,
         }

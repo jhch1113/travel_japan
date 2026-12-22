@@ -27,6 +27,7 @@ from core.models.query import (
     RoomFilter,
     SearchQuery,
 )
+from core.pricing.airport_transit import estimate_airport_transit
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
 from core.providers.serpapi_flights import (
     SerpApiFlightsProvider,
@@ -136,6 +137,8 @@ class TripPlannerService:
                     "airline": " / ".join(airlines),
                     "stops": 0 if nonstop_only else max(o_leg.stops, r_leg.stops),
                     "duration_min": dur_sum,
+                    "arr_airport": o_leg.arr_airport,
+                    "dep_return_airport": r_leg.dep_airport,
                     "matrix_id": snap.matrix_id,
                 }
             if len(matched) == len(stays):
@@ -517,6 +520,7 @@ class TripPlannerService:
                     win_summary.flight_airline = m_hit["airline"]
                     win_summary.flight_stops = m_hit["stops"]
                     win_summary.flight_duration_min = m_hit["duration_min"]
+                    win_summary.flight_airport = m_hit.get("arr_airport")
                     continue
                 try:
                     f_res, live_called = await self.flights_provider.search_window(
@@ -549,6 +553,8 @@ class TripPlannerService:
                         win_summary.flight_airline = ", ".join(co.airlines) if co.airlines else None
                         win_summary.flight_stops = co.stops
                         win_summary.flight_duration_min = co.total_duration_min
+                        if co.legs and co.legs[0].arrival_airport_id:
+                            win_summary.flight_airport = co.legs[0].arrival_airport_id
                     elif f_res.lowest_price_krw is not None:
                         win_summary.flight_price_krw = f_res.lowest_price_krw
                         win_summary.flight_price_jpy = f_res.lowest_price_jpy
@@ -598,16 +604,52 @@ class TripPlannerService:
                     win_summary.stay_total_krw = best_stay.best_total_krw
                     win_summary.stay_total_jpy = best_stay.best_total_jpy
                     win_summary.stay_per_night_krw = best_stay.best_per_night_krw
+                    stay_area = getattr(best_stay, "area_name", None) or getattr(best_stay, "station_walk_text", None)
+                    stay_lat = getattr(best_stay, "lat", None)
+                    stay_lng = getattr(best_stay, "lng", None)
+                    hub_hint = priority_hubs[0] if priority_hubs else None
+                    tr_est = estimate_airport_transit(
+                        win_summary.flight_airport or arr_meta["primary_airport"],
+                        city,
+                        area_name=stay_area or hub_hint,
+                        lat=stay_lat,
+                        lng=stay_lng,
+                        mode="express",
+                        jpy_to_krw_rate=fx_rate,
+                    )
+                    if tr_est is not None:
+                        win_summary.flight_airport = win_summary.flight_airport or tr_est.arrival_airport
+                        win_summary.airport_transit_rt_krw = tr_est.roundtrip_krw
+                        win_summary.airport_transit_min = tr_est.oneway_minutes
+                        win_summary.airport_transit_route = f"{tr_est.hub_label_ko}({tr_est.route_label})"
 
         # 4. Combine Flight + Stay totals & compute deltas
         windows = list(summaries_by_checkin.values())
         for w in windows:
+            if w.airport_transit_rt_krw is None and w.flight_price_krw is not None:
+                hub_hint = priority_hubs[0] if priority_hubs else None
+                tr_est = estimate_airport_transit(
+                    w.flight_airport or arr_meta["primary_airport"],
+                    city,
+                    area_name=hub_hint,
+                    mode="express",
+                    jpy_to_krw_rate=fx_rate,
+                )
+                if tr_est is not None:
+                    w.flight_airport = w.flight_airport or tr_est.arrival_airport
+                    w.airport_transit_rt_krw = tr_est.roundtrip_krw
+                    w.airport_transit_min = tr_est.oneway_minutes
+                    w.airport_transit_route = f"{tr_est.hub_label_ko}({tr_est.route_label})"
+
             if w.flight_price_krw is not None and w.stay_total_krw is not None:
                 w.combined_total_krw = w.flight_price_krw + w.stay_total_krw
                 w.combined_total_jpy = (w.flight_price_jpy or 0) + (w.stay_total_jpy or 0)
             elif w.flight_price_krw is not None and not include_stays:
                 w.combined_total_krw = w.flight_price_krw
                 w.combined_total_jpy = w.flight_price_jpy
+
+            if w.combined_total_krw is not None:
+                w.true_trip_total_krw = w.combined_total_krw + (w.airport_transit_rt_krw or 0)
 
         combined_vals = [
             w.combined_total_krw for w in windows if w.combined_total_krw is not None

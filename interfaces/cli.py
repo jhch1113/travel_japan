@@ -987,6 +987,9 @@ def flight_matrix_cmd(
     verify_roundtrip_top_k: Annotated[int, typer.Option("--verify-roundtrip-top-k", help="박수 층화 상위 K개 구간 왕복 검증")] = 0,
     verify_all_roundtrip: Annotated[bool, typer.Option("--verify-all-roundtrip", help="전 구간 왕복 검증 (정확해 탐색)")] = False,
     include_naver: Annotated[bool, typer.Option("--include-naver", help="네이버 항공권 로컬 브라우저 검증(SerpApi 0회)")] = False,
+    target_area: Annotated[Optional[str], typer.Option("--target-area", help="공항 교통비 기준 숙소 권역 (예: shinjuku, ueno)")] = None,
+    transit_mode: Annotated[str, typer.Option("--transit-mode", help="공항 교통비 모드 (express|budget|none)")] = "express",
+    checked_baggage: Annotated[bool, typer.Option("--checked-baggage", help="위탁수하물 15kg 기준 추가비용 포함 비교")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="API 호출 없이 예상 편도 호출 수만 확인")] = False,
     force_refresh: Annotated[bool, typer.Option("--force-refresh", help="캐시 무시 후 가격 변동 갱신")] = False,
     mock: Annotated[bool, typer.Option("--mock", help="Mock 편도 데이터로 검증")] = False,
@@ -1051,6 +1054,13 @@ def flight_matrix_cmd(
         console.print(day_table)
 
         pairs = svc.query_combinations(snap, top_k=top_k)
+        unified = svc.query_unified_fares(
+            snap,
+            target_area=target_area,
+            transit_mode=transit_mode,
+            require_checked_baggage=checked_baggage,
+            top_k=top_k,
+        )
         combo_table = Table(title=f"로컬 조합 상위 {len(pairs)}개 (API 추가 호출 0회)")
         combo_table.add_column("일정 (박수)", style="cyan")
         combo_table.add_column("합산 왕복가", justify="right", style="bold green")
@@ -1065,6 +1075,13 @@ def flight_matrix_cmd(
                 escape(f"{o.airline} {o.flight_number or ''}\n{o.dep_airport} {o.dep_time}→{o.arr_airport} {o.arr_time} (₩{o.price_krw:,})"),
                 escape(f"{r.airline} {r.flight_number or ''}\n{r.dep_airport} {r.dep_time}→{r.arr_airport} {r.arr_time} (₩{r.price_krw:,})"),
                 "동일" if p.same_airline else "교차",
+            )
+        if unified.get("fares"):
+            top_u = unified["fares"][0]
+            console.print(
+                f"실결제 체감 1위(교통·수하물 반영): {top_u.outbound_date}~{top_u.return_date} "
+                f"항공 ₩{top_u.total_price_krw:,} + 교통 ₩{top_u.transit_rt_krw:,} + 수하물 ₩{top_u.baggage_addon_krw:,} "
+                f"= ₩{top_u.effective_total_krw:,}"
             )
         console.print(combo_table)
 
