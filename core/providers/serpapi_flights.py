@@ -259,6 +259,7 @@ class SerpApiFlightsProvider:
         outbound_times: str | None = None,
         return_times: str | None = None,
         currency: str = "KRW",
+        deep_search: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "engine": "google_flights",
@@ -287,6 +288,8 @@ class SerpApiFlightsProvider:
             params["outbound_times"] = outbound_times.strip()
         if return_times and return_times.strip():
             params["return_times"] = return_times.strip()
+        if deep_search:
+            params["deep_search"] = "true"
 
         api_key = self.settings.get_serpapi_key()
         if api_key:
@@ -306,6 +309,7 @@ class SerpApiFlightsProvider:
         outbound_times: str | None = None,
         return_times: str | None = None,
         currency: str = "KRW",
+        deep_search: bool = False,
     ) -> str:
         params = self.build_query_params(
             origin=origin,
@@ -318,6 +322,7 @@ class SerpApiFlightsProvider:
             outbound_times=outbound_times,
             return_times=return_times,
             currency=currency,
+            deep_search=deep_search,
         )
         return make_cache_key("serpapi_google_flights_v1", params)
 
@@ -333,6 +338,7 @@ class SerpApiFlightsProvider:
         max_stops: int | None = None,
         outbound_times: str | None = None,
         return_times: str | None = None,
+        deep_search: bool = False,
     ) -> bool:
         key = self.cache_key_for(
             origin=origin,
@@ -344,6 +350,7 @@ class SerpApiFlightsProvider:
             max_stops=max_stops,
             outbound_times=outbound_times,
             return_times=return_times,
+            deep_search=deep_search,
         )
         return self.cache.has_valid(key)
 
@@ -365,6 +372,7 @@ class SerpApiFlightsProvider:
         mock: bool = False,
         max_price_krw: int | None = None,
         max_offers: int = 8,
+        deep_search: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> tuple[FlightWindowResult, bool]:
         """Search round-trip flights for one date window.
@@ -397,6 +405,7 @@ class SerpApiFlightsProvider:
                 from_cache=False,
                 max_price_krw=max_price_krw,
                 max_offers=max_offers,
+                deep_search=deep_search,
             )
             return res, False
 
@@ -434,6 +443,7 @@ class SerpApiFlightsProvider:
             max_stops=max_stops,
             outbound_times=outbound_times,
             return_times=return_times,
+            deep_search=deep_search,
         )
         cached_payload = None if force_refresh else self.cache.get(cache_key)
         from_cache = cached_payload is not None
@@ -454,6 +464,7 @@ class SerpApiFlightsProvider:
                     max_stops=max_stops,
                     outbound_times=outbound_times,
                     return_times=return_times,
+                    deep_search=deep_search,
                 )
                 resp = await client.get(SERPAPI_ENDPOINT, params=params)
                 resp.raise_for_status()
@@ -489,6 +500,7 @@ class SerpApiFlightsProvider:
             from_cache=from_cache,
             max_price_krw=max_price_krw,
             max_offers=max_offers,
+            deep_search=deep_search,
         )
         return res, made_live_call
 
@@ -503,6 +515,7 @@ class SerpApiFlightsProvider:
         max_stops: int | None = None,
         outbound_times: str | None = None,
         currency: str = "KRW",
+        deep_search: bool = False,
     ) -> dict[str, Any]:
         """Build SerpApi `google_flights` one-way (`type=2`) query parameters."""
         params: dict[str, Any] = {
@@ -528,6 +541,8 @@ class SerpApiFlightsProvider:
 
         if outbound_times and outbound_times.strip():
             params["outbound_times"] = outbound_times.strip()
+        if deep_search:
+            params["deep_search"] = "true"
 
         api_key = self.settings.get_serpapi_key()
         if api_key:
@@ -545,6 +560,7 @@ class SerpApiFlightsProvider:
         max_stops: int | None = None,
         outbound_times: str | None = None,
         currency: str = "KRW",
+        deep_search: bool = False,
     ) -> str:
         params = self.build_oneway_query_params(
             origin=origin,
@@ -555,6 +571,7 @@ class SerpApiFlightsProvider:
             max_stops=max_stops,
             outbound_times=outbound_times,
             currency=currency,
+            deep_search=deep_search,
         )
         return make_cache_key("serpapi_google_flights_oneway_v1", params)
 
@@ -568,6 +585,7 @@ class SerpApiFlightsProvider:
         nonstop_only: bool = True,
         max_stops: int | None = None,
         outbound_times: str | None = None,
+        deep_search: bool = False,
     ) -> bool:
         key = self.oneway_cache_key_for(
             origin=origin,
@@ -577,6 +595,7 @@ class SerpApiFlightsProvider:
             nonstop_only=nonstop_only,
             max_stops=max_stops,
             outbound_times=outbound_times,
+            deep_search=deep_search,
         )
         return self.cache.has_valid(key)
 
@@ -595,6 +614,7 @@ class SerpApiFlightsProvider:
         force_refresh: bool = False,
         mock: bool = False,
         max_offers: int = 5,
+        deep_search: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> tuple[FlightMatrixDaySnapshot, bool]:
         """Search one-way flights for a single date & direction.
@@ -647,6 +667,7 @@ class SerpApiFlightsProvider:
             nonstop_only=nonstop_only,
             max_stops=max_stops,
             outbound_times=outbound_times,
+            deep_search=deep_search,
         )
         cached_payload = None if force_refresh else self.cache.get(cache_key)
         from_cache = cached_payload is not None
@@ -665,6 +686,7 @@ class SerpApiFlightsProvider:
                     nonstop_only=nonstop_only,
                     max_stops=max_stops,
                     outbound_times=outbound_times,
+                    deep_search=deep_search,
                 )
                 resp = await client.get(SERPAPI_ENDPOINT, params=params)
                 resp.raise_for_status()
@@ -714,6 +736,7 @@ def parse_google_flights_payload(
     from_cache: bool = False,
     max_price_krw: int | None = None,
     max_offers: int = 8,
+    deep_search: bool = False,
 ) -> FlightWindowResult:
     """Pure parser converting SerpApi `google_flights` JSON into `FlightWindowResult`."""
     nights = max(1, (return_date - outbound_date).days)
@@ -801,6 +824,8 @@ def parse_google_flights_payload(
                     extensions=extensions,
                     booking_url=str(direct_url) if direct_url else deeplinks[0].url,
                     from_cache=from_cache,
+                    ticketing_type="google_roundtrip",
+                    deep_search=deep_search,
                 )
             )
 

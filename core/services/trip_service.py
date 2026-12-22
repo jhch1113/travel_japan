@@ -174,6 +174,7 @@ class TripPlannerService:
         force_refresh: bool = False,
         mock: bool = False,
         max_offers_per_window: int = 5,
+        deep_search: bool = False,
     ) -> FlightSearchReport:
         """Search round-trip Google Flights across all sliding windows in `[range_start, range_end]`."""
         window_spec = DateWindowSpec(
@@ -205,6 +206,7 @@ class TripPlannerService:
                 max_stops=max_stops,
                 outbound_times=outbound_times,
                 return_times=return_times,
+                deep_search=deep_search,
             ):
                 cache_hits += 1
             else:
@@ -276,6 +278,7 @@ class TripPlannerService:
                         mock=mock,
                         max_price_krw=max_price_krw,
                         max_offers=max_offers_per_window,
+                        deep_search=deep_search,
                         http_client=(
                             None if self.flights_provider._client is not None else shared_client
                         ),

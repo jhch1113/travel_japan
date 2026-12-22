@@ -17,7 +17,7 @@
 - [빠른 시작](#빠른-시작)
 - [환경 변수 설정](#환경-변수-설정)
 - [AI 에이전트 연동 (Claude Code & Antigravity)](#ai-에이전트-연동-claude-code--antigravity)
-- [제공 MCP 도구 (12종)](#제공-mcp-도구-12종)
+- [제공 MCP 도구 (13종)](#제공-mcp-도구-13종)
 - [주요 CLI 사용법](#주요-cli-사용법)
 - [프로젝트 구조](#프로젝트-구조)
 - [보안 및 준법 원칙](#보안-및-준법-원칙)
@@ -135,7 +135,7 @@ uv run pytest -q
 
 ---
 
-## 제공 MCP 도구 (12종)
+## 제공 MCP 도구 (13종)
 
 | 도구명 | 비용 / 모드 | 설명 |
 |---|---|---|
@@ -144,8 +144,9 @@ uv run pytest -q
 | `get_filtered_deeplinks` | 0회 | 5대 숙소 플랫폼 조건 필터 반영 검색 딥링크 생성 |
 | `get_price_history` | 0회 (로컬) | SQLite 누적 가격 히스토리 및 직전 조회 대비 가격 하락 내역 조회 |
 | `search_flights` | SerpApi (`dry_run=True` 기본) | `Google Flights` 날짜 구간별 왕복 최저가 + 4대 항공권 딥링크 (`outbound_times`/`return_times` 지원) |
-| `build_flight_matrix` | SerpApi (`dry_run=True` 기본) | 출발·귀국 편도(`type=2`)를 분리 조회해 JSON으로 저장하고 모든 N박 조합과 가격 변동(diff) 계산 |
-| `query_flight_matrix` | 0회 (로컬) | 저장된 편도 매트릭스 JSON에서 박수·예산·항공사·제외날짜로 왕복 조합 즉시 조회 |
+| `build_flight_matrix` | SerpApi (`dry_run=True` 기본) | 출발·귀국 편도(`type=2`) + 선택적 왕복(`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`)·네이버(`include_naver`) 하이브리드 매트릭스 저장 및 가격 변동(diff) 계산 |
+| `query_flight_matrix` | 0회 (로컬) | 저장된 매트릭스 JSON에서 발권유형(`oneway_split_*` / `google_roundtrip` / `naver_roundtrip`)·결제조건(일반/카드할인 분리)·박수·예산으로 통합 최저가 즉시 조회 |
+| `search_naver_flights` | SerpApi 0회 / `local_personal` | 네이버 항공권(`flight.naver.com`) 왕복 최저가(일반 vs 카드할인 분리, 6시간 SQLite 캐시) 로컬 조회 |
 | `compare_trip_windows` | SerpApi (`dry_run=True` 기본) | 모든 N박 구간의 **[왕복 항공권 + N박 숙소 = 총 여행경비]** 비교·정렬 (저장된 매트릭스 자동 재사용) |
 | `inspect_airbnb_listings` | Chrome / `local_personal` | 에어비앤비 상세 페이지에서 전용욕실·역 도보·호스트·후기·총액 추출 (정적 14일·가격 6시간 캐시) |
 | `query_cached_airbnb` | 0회 (로컬) | 로컬 에어비앤비 캐시에서 일정·예산·평점·지역·가격하락 조건으로 즉시 조회 |
@@ -207,7 +208,7 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 │   └── ...                              # calendar, classifiers, enrichers, pricing, browser, pipeline
 ├── interfaces/
 │   ├── cli.py                           # Typer + Rich CLI
-│   ├── mcp_server.py                    # stdio MCP 서버 (12종 도구)
+│   ├── mcp_server.py                    # stdio MCP 서버 (13종 도구)
 │   └── web_api_stub.py                  # 향후 웹 연동용 비동기 어댑터 & FastAPI 팩토리
 └── tests/                               # 단위·통합·아키텍처 경계·보안 가드 pytest 스위트
 ```

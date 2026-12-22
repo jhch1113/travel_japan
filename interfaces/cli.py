@@ -983,6 +983,10 @@ def flight_matrix_cmd(
     return_times: Annotated[Optional[str], typer.Option("--return-times", help="귀국 출발 시간대 필터 (예: 12,23)")] = "12,23",
     max_offers_per_day: Annotated[int, typer.Option("--max-offers-per-day", help="날짜별 저장할 최저가 편수")] = 5,
     top_k: Annotated[int, typer.Option("--top-k", help="출력할 상위 조합 수")] = 10,
+    deep_search: Annotated[bool, typer.Option("--deep-search", help="Google Flights deep_search 활성화")] = False,
+    verify_roundtrip_top_k: Annotated[int, typer.Option("--verify-roundtrip-top-k", help="박수 층화 상위 K개 구간 왕복 검증")] = 0,
+    verify_all_roundtrip: Annotated[bool, typer.Option("--verify-all-roundtrip", help="전 구간 왕복 검증 (정확해 탐색)")] = False,
+    include_naver: Annotated[bool, typer.Option("--include-naver", help="네이버 항공권 로컬 브라우저 검증(SerpApi 0회)")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="API 호출 없이 예상 편도 호출 수만 확인")] = False,
     force_refresh: Annotated[bool, typer.Option("--force-refresh", help="캐시 무시 후 가격 변동 갱신")] = False,
     mock: Annotated[bool, typer.Option("--mock", help="Mock 편도 데이터로 검증")] = False,
@@ -1008,6 +1012,10 @@ def flight_matrix_cmd(
             dry_run=dry_run,
             force_refresh=force_refresh,
             mock=mock,
+            deep_search=deep_search,
+            verify_roundtrip_top_k=verify_roundtrip_top_k,
+            verify_all_roundtrip=verify_all_roundtrip,
+            include_naver=include_naver,
         )
     )
     console.print(
@@ -1191,6 +1199,77 @@ def rakuten_global_cmd(
             escape(o.deeplink_url),
         )
     console.print(table)
+
+
+@app.command("naver-flights")
+def naver_flights_cmd(
+    city: Annotated[str, typer.Option("--city", help="도착 도시 (tokyo, osaka 등)")] = "tokyo",
+    origin: Annotated[str, typer.Option("--origin", help="출발 공항 (예: ICN,GMP)")] = "ICN,GMP",
+    arrival_id: Annotated[Optional[str], typer.Option("--arrival-id", help="도착 공항 직접 지정")] = None,
+    outbound_date: Annotated[str, typer.Option("--outbound-date", help="출발일 YYYY-MM-DD")] = "2027-01-03",
+    return_date: Annotated[str, typer.Option("--return-date", help="귀국일 YYYY-MM-DD")] = "2027-01-09",
+    adults: Annotated[int, typer.Option("--adults", help="성인 인원")] = 1,
+    nonstop: Annotated[bool, typer.Option("--nonstop/--include-stops", help="직항만 조회")] = True,
+    outbound_times: Annotated[Optional[str], typer.Option("--outbound-times", help="출발 시간대 필터 (예: 5,11)")] = None,
+    return_times: Annotated[Optional[str], typer.Option("--return-times", help="귀국 시간대 필터 (예: 12,23)")] = None,
+    include_card_discounts: Annotated[bool, typer.Option("--include-card-discounts/--unconditional-only", help="카드할인 운임 포함 여부")] = True,
+    max_offers: Annotated[int, typer.Option("--max-offers", help="최대 표시 건수")] = 8,
+    force_refresh: Annotated[bool, typer.Option("--force-refresh", help="캐시 무시 후 재조회")] = False,
+    mock: Annotated[bool, typer.Option("--mock", help="Mock 데이터로 검증")] = False,
+) -> None:
+    """[local_personal · SerpApi 0회] 네이버 항공권 왕복 최저가를 조회합니다(일반/카드할인 분리)."""
+    from core.providers.naver_flights_browser import NaverFlightsBrowserProvider
+
+    out_d = date.fromisoformat(outbound_date)
+    ret_d = date.fromisoformat(return_date)
+    settings = get_settings()
+    cache = SQLiteCache(settings.cache_db_path)
+
+    async def _run():
+        fx = settings.jpy_to_krw_rate
+        if not mock:
+            fx, _ = await fetch_live_jpy_to_krw_rate(cache, fallback_rate=settings.jpy_to_krw_rate)
+        prov = NaverFlightsBrowserProvider(settings, cache, allow_interactive_cli_prompt=True)
+        return await prov.search_roundtrip_window(
+            city=city,
+            origin=origin,
+            arrival_id=arrival_id,
+            outbound_date=out_d,
+            return_date=ret_d,
+            adults=adults,
+            nonstop_only=nonstop,
+            outbound_times=outbound_times,
+            return_times=return_times,
+            include_card_discounts=include_card_discounts,
+            jpy_to_krw_rate=fx,
+            max_offers=max_offers,
+            force_refresh=force_refresh,
+            mock=mock,
+        )
+
+    fares, from_cache, note = asyncio.run(_run())
+    table = Table(
+        title=f"네이버 항공권 {city.upper()} {out_d}~{ret_d} | {len(fares)}건 (캐시:{from_cache}, SerpApi 0회)"
+    )
+    table.add_column("총액 (KRW)", justify="right", style="bold green")
+    table.add_column("결제 조건")
+    table.add_column("항공사")
+    table.add_column("출발편")
+    table.add_column("귀국편")
+    table.add_column("수하물")
+    for f in fares:
+        pay_str = f"카드할인({f.payment_note})" if f.payment_condition == "card_discount" else "일반"
+        table.add_row(
+            f"₩{f.total_price_krw:,}",
+            escape(pay_str),
+            escape(", ".join(f.airlines)),
+            escape(f.outbound_summary),
+            escape(f.return_summary or "-"),
+            escape(f.baggage_note or "-"),
+        )
+    console.print(table)
+    if note:
+        console.print(f"[yellow]{escape(note)}[/yellow]")
 
 
 if __name__ == "__main__":

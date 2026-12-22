@@ -144,8 +144,9 @@ Add the server to your global MCP config (`~/.gemini/config/mcp_config.json`) an
 | `get_filtered_deeplinks` | 0 calls | Generate filtered search deeplinks across 5 stay platforms |
 | `get_price_history` | 0 calls (local) | Query SQLite price history and price drops vs. previous snapshots |
 | `search_flights` | SerpApi (`dry_run=True` default) | Round-trip `Google Flights` lowest prices + 4 flight deeplinks (supports `outbound_times`/`return_times`) |
-| `build_flight_matrix` | SerpApi (`dry_run=True` default) | Fetch split one-way legs (`type=2`), save JSON snapshots, and compute all N-night pairs & price diffs |
-| `query_flight_matrix` | 0 calls (local) | Filter saved flight matrix JSON by nights, budget, airline, or excluded dates |
+| `build_flight_matrix` | SerpApi (`dry_run=True` default) | Hybrid matrix combining split one-way legs (`type=2`) with optional Google round-trip (`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) & Naver (`include_naver`) verification |
+| `query_flight_matrix` | 0 calls (local) | Filter saved matrix JSON across ticketing types (`oneway_split_*`, `google_roundtrip`, `naver_roundtrip`), payment condition (unconditional vs card discount), nights, and budget |
+| `search_naver_flights` | 0 SerpApi / `local_personal` | Search `flight.naver.com` round-trip fares locally (unconditional vs card-discount split, 6h SQLite cache) |
 | `compare_trip_windows` | SerpApi (`dry_run=True` default) | Compare **[round-trip flight + N-night stay = total cost]** across windows (auto-reuses saved flight matrix) |
 | `inspect_airbnb_listings` | Chrome / `local_personal` | Open Airbnb listing pages in Chrome for bath status, walk time, host, reviews, and totals (14d static / 6h price cache) |
 | `query_cached_airbnb` | 0 calls (local) | Query locally cached Airbnb metadata + price snapshots by dates, budget, rating, area, or price drops |
@@ -207,7 +208,7 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 │   └── ...                              # calendar, classifiers, enrichers, pricing, browser, pipeline
 ├── interfaces/
 │   ├── cli.py                           # Typer + Rich CLI
-│   ├── mcp_server.py                    # stdio MCP server (12 tools)
+│   ├── mcp_server.py                    # stdio MCP server (13 tools)
 │   └── web_api_stub.py                  # Async adapter & FastAPI factory stub for future web use
 └── tests/                               # Unit, integration, boundary & security pytest suite
 ```

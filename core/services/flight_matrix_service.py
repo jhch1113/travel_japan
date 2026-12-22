@@ -27,8 +27,11 @@ from core.models.flight import (
     FlightMatrixDaySnapshot,
     FlightMatrixPair,
     FlightMatrixSnapshot,
+    UnifiedFlightFare,
 )
+from core.browser.challenge_guard import ChallengeDetectedError
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
+from core.providers.naver_flights_browser import NaverFlightsBrowserProvider
 from core.providers.serpapi_flights import (
     SerpApiFlightsProvider,
     normalize_origin_code,
@@ -74,6 +77,61 @@ def compute_matrix_dates(
     return sorted(outbound_set), sorted(return_set), pair_count
 
 
+def select_hybrid_candidate_windows(
+    pairs: list[FlightMatrixPair],
+    top_k: int,
+    *,
+    verify_all: bool = False,
+) -> list[tuple[date, date, int]]:
+    """Select candidate windows for round-trip verification without duration starvation.
+
+    - If `verify_all=True`: returns all unique `(outbound_date, return_date, nights)` windows.
+    - Otherwise: first selects the cheapest window for EACH distinct `nights` count
+      (so 5N/6N/7N are all represented), then fills remaining slots up to `top_k` by lowest
+      `total_price_krw`.
+    """
+    if not pairs:
+        return []
+
+    seen: set[tuple[date, date, int]] = set()
+    unique_pairs: list[FlightMatrixPair] = []
+    for p in sorted(pairs, key=lambda x: (x.total_price_krw, -x.nights, x.outbound_date)):
+        key = (p.outbound_date, p.return_date, p.nights)
+        if key not in seen:
+            seen.add(key)
+            unique_pairs.append(p)
+
+    if verify_all:
+        return [(p.outbound_date, p.return_date, p.nights) for p in unique_pairs]
+
+    eff_k = max(1, top_k)
+    chosen: list[tuple[date, date, int]] = []
+    chosen_set: set[tuple[date, date, int]] = set()
+
+    # Pass 1: cheapest window per distinct night count (duration-stratified)
+    best_by_nights: dict[int, FlightMatrixPair] = {}
+    for p in unique_pairs:
+        if p.nights not in best_by_nights:
+            best_by_nights[p.nights] = p
+    for _, p in sorted(best_by_nights.items(), key=lambda kv: (kv[1].total_price_krw, -kv[0])):
+        if len(chosen) >= eff_k:
+            break
+        key = (p.outbound_date, p.return_date, p.nights)
+        chosen.append(key)
+        chosen_set.add(key)
+
+    # Pass 2: fill remaining slots with overall cheapest windows
+    for p in unique_pairs:
+        if len(chosen) >= eff_k:
+            break
+        key = (p.outbound_date, p.return_date, p.nights)
+        if key not in chosen_set:
+            chosen.append(key)
+            chosen_set.add(key)
+
+    return chosen
+
+
 def build_matrix_id(
     *,
     origin: str,
@@ -85,6 +143,7 @@ def build_matrix_id(
     outbound_times: str | None = None,
     return_times: str | None = None,
     nonstop_only: bool = True,
+    deep_search: bool = False,
 ) -> str:
     """Create a deterministic, filesystem-safe snapshot identifier."""
 
@@ -107,6 +166,8 @@ def build_matrix_id(
         parts.append(f"ret{_slug(return_times)}")
     if not nonstop_only:
         parts.append("stops")
+    if deep_search:
+        parts.append("deep")
     return "_".join(parts)
 
 
@@ -233,6 +294,11 @@ class FlightMatrixService:
         dry_run: bool = True,
         force_refresh: bool = False,
         mock: bool = False,
+        deep_search: bool = False,
+        verify_roundtrip_top_k: int = 0,
+        verify_all_roundtrip: bool = False,
+        include_naver: bool = False,
+        naver_provider: NaverFlightsBrowserProvider | None = None,
     ) -> FlightMatrixSnapshot:
         """Build or refresh a one-way split flight matrix JSON for `[range_start, range_end]`."""
         norm_origin = normalize_origin_code(origin)
@@ -261,6 +327,7 @@ class FlightMatrixService:
             outbound_times=outbound_times,
             return_times=return_times,
             nonstop_only=nonstop_only,
+            deep_search=deep_search,
         )
 
         # Load prior JSON snapshot (if any) to track price diffs
@@ -285,6 +352,7 @@ class FlightMatrixService:
                 nonstop_only=nonstop_only,
                 max_stops=max_stops,
                 outbound_times=outbound_times,
+                deep_search=deep_search,
             ):
                 cache_hits += 1
             else:
@@ -300,10 +368,38 @@ class FlightMatrixService:
                 nonstop_only=nonstop_only,
                 max_stops=max_stops,
                 outbound_times=return_times,
+                deep_search=deep_search,
             ):
                 cache_hits += 1
             else:
                 planned_calls += 1
+
+        rt_planned_upper = 0
+        if not mock and self.settings.has_serpapi_key:
+            if verify_all_roundtrip:
+                for out_d in out_dates:
+                    for ret_d in ret_dates:
+                        n = (ret_d - out_d).days
+                        eff_max_n = min(max_nights, (range_end - range_start).days) if max_nights is not None else (range_end - range_start).days
+                        if min_nights <= n <= eff_max_n:
+                            if not force_refresh and self.flights_provider.has_cached(
+                                origin=norm_origin,
+                                arrival_id=eff_dest,
+                                outbound_date=out_d,
+                                return_date=ret_d,
+                                adults=adults,
+                                nonstop_only=nonstop_only,
+                                max_stops=max_stops,
+                                outbound_times=outbound_times,
+                                return_times=return_times,
+                                deep_search=deep_search,
+                            ):
+                                cache_hits += 1
+                            else:
+                                rt_planned_upper += 1
+            elif verify_roundtrip_top_k > 0:
+                rt_planned_upper = min(verify_roundtrip_top_k, pair_count)
+        planned_calls += rt_planned_upper
 
         snapshot = FlightMatrixSnapshot(
             matrix_id=matrix_id,
@@ -316,12 +412,14 @@ class FlightMatrixService:
             max_nights=max_nights,
             adults=adults,
             nonstop_only=nonstop_only,
+            deep_search=deep_search,
             outbound_times=outbound_times,
             return_times=return_times,
             jpy_to_krw_rate=fx_rate,
             dry_run=dry_run,
             serpapi_calls_planned=planned_calls,
             serpapi_cache_hits=cache_hits,
+            total_possible_windows=pair_count,
             json_path=str(prior_path) if prior_path.exists() else None,
         )
 
@@ -344,9 +442,16 @@ class FlightMatrixService:
                     time_window=return_times,
                     status="dry_run",
                 )
+            rt_msg = ""
+            if verify_all_roundtrip:
+                rt_msg = f" + 왕복 전수 검증 최대 {rt_planned_upper}회"
+            elif verify_roundtrip_top_k > 0:
+                rt_msg = f" + 왕복 상위 {min(verify_roundtrip_top_k, pair_count)}개 구간 검증(최대 {rt_planned_upper}회)"
+            if include_naver:
+                rt_msg += " + 네이버 항공권 로컬 조회(SerpApi 0회)"
             snapshot.notes.append(
                 f"dry_run: 출발 {len(out_dates)}일 + 귀국 {len(ret_dates)}일 = 편도 {len(out_dates) + len(ret_dates)}회 조회로 "
-                f"총 {pair_count}개 왕복 조합 계산 가능 (신규 SerpApi 호출 {planned_calls}회 / 캐시 히트 {cache_hits}회)."
+                f"총 {pair_count}개 왕복 조합 계산 가능{rt_msg} (신규 SerpApi 호출 예상 최대 {planned_calls}회 / 캐시 히트 {cache_hits}회)."
             )
             return snapshot
 
@@ -411,6 +516,7 @@ class FlightMatrixService:
                     force_refresh=force_refresh,
                     mock=mock,
                     max_offers=max_offers_per_day,
+                    deep_search=deep_search,
                     http_client=None if self.flights_provider._client is not None else shared_client,
                 )
                 if live:
@@ -435,6 +541,7 @@ class FlightMatrixService:
                     force_refresh=force_refresh,
                     mock=mock,
                     max_offers=max_offers_per_day,
+                    deep_search=deep_search,
                     http_client=None if self.flights_provider._client is not None else shared_client,
                 )
                 if live:
@@ -443,6 +550,116 @@ class FlightMatrixService:
                 if prior_snap:
                     _apply_diff("return", iso, day_snap, prior_snap.return_days)
                 snapshot.return_days[iso] = day_snap
+
+            # 3. Optional hybrid round-trip verification (Google Flights RT + Naver Flights RT)
+            all_pairs = self.query_combinations(snapshot, top_k=500)
+            snapshot.total_possible_windows = len(all_pairs)
+            do_google_rt = verify_all_roundtrip or verify_roundtrip_top_k > 0
+            if do_google_rt or include_naver:
+                eff_k = verify_roundtrip_top_k if verify_roundtrip_top_k > 0 else 3
+                candidates = select_hybrid_candidate_windows(
+                    all_pairs,
+                    top_k=eff_k,
+                    verify_all=verify_all_roundtrip,
+                )
+                active_naver = (
+                    naver_provider
+                    or (NaverFlightsBrowserProvider(self.settings, self.cache) if include_naver else None)
+                )
+                for out_d, ret_d, n_nights in candidates:
+                    win_key = f"{out_d.isoformat()}~{ret_d.isoformat()}"
+                    win_fares: list[UnifiedFlightFare] = []
+
+                    if do_google_rt:
+                        try:
+                            rt_res, rt_live = await self.flights_provider.search_window(
+                                city=city,
+                                origin=norm_origin,
+                                outbound_date=out_d,
+                                return_date=ret_d,
+                                adults=adults,
+                                nonstop_only=nonstop_only,
+                                max_stops=max_stops,
+                                outbound_times=outbound_times,
+                                return_times=return_times,
+                                arrival_id=eff_dest,
+                                jpy_to_krw_rate=fx_rate,
+                                force_refresh=force_refresh,
+                                mock=mock,
+                                max_offers=3,
+                                deep_search=deep_search,
+                                http_client=(
+                                    None if self.flights_provider._client is not None else shared_client
+                                ),
+                            )
+                            if rt_live:
+                                calls_made += 1
+                            for offer in rt_res.offers[:3]:
+                                out_sum = ""
+                                if offer.legs:
+                                    l0 = offer.legs[0]
+                                    out_sum = (
+                                        f"{l0.departure_airport_id} {l0.departure_time}->"
+                                        f"{l0.arrival_airport_id} {l0.arrival_time} {l0.airline}"
+                                    ).strip()
+                                win_fares.append(
+                                    UnifiedFlightFare(
+                                        outbound_date=out_d,
+                                        return_date=ret_d,
+                                        nights=n_nights,
+                                        ticketing_type="google_roundtrip",
+                                        source_site="google_flights",
+                                        payment_condition="unconditional",
+                                        total_price_krw=offer.price_krw,
+                                        total_price_jpy=offer.price_jpy,
+                                        airlines=list(offer.airlines),
+                                        outbound_summary=out_sum,
+                                        return_summary="서버 시간필터 적용(귀국편 상세 미반환)",
+                                        return_detail_level="server_filtered",
+                                        stops=offer.stops,
+                                        booking_url=offer.booking_url,
+                                        from_cache=offer.from_cache,
+                                    )
+                                )
+                        except Exception as exc:  # noqa: BLE001
+                            snapshot.notes.append(f"왕복 검증 실패({win_key}): {exc}")
+
+                    if include_naver and active_naver is not None:
+                        try:
+                            n_fares, _n_cached, n_note = await active_naver.search_roundtrip_window(
+                                city=city,
+                                origin=norm_origin,
+                                arrival_id=eff_dest,
+                                outbound_date=out_d,
+                                return_date=ret_d,
+                                adults=adults,
+                                nonstop_only=nonstop_only,
+                                outbound_times=outbound_times,
+                                return_times=return_times,
+                                include_card_discounts=True,
+                                jpy_to_krw_rate=fx_rate,
+                                max_offers=3,
+                                force_refresh=force_refresh,
+                                mock=mock,
+                            )
+                            win_fares.extend(n_fares)
+                            if n_note:
+                                snapshot.notes.append(f"네이버({win_key}): {n_note}")
+                        except ChallengeDetectedError as exc:
+                            snapshot.notes.append(f"네이버 보안확인 감지({win_key}) — 우회 없이 중단: {exc}")
+                            include_naver = False
+                        except Exception as exc:  # noqa: BLE001
+                            snapshot.notes.append(f"네이버 조회 건너뜀({win_key}): {exc}")
+
+                    if win_fares:
+                        snapshot.roundtrip_fares[win_key] = win_fares
+
+                snapshot.verified_roundtrip_windows = len(snapshot.roundtrip_fares)
+                if snapshot.verified_roundtrip_windows < snapshot.total_possible_windows:
+                    snapshot.notes.append(
+                        f"왕복 검증 커버리지: {snapshot.verified_roundtrip_windows}/{snapshot.total_possible_windows}개 구간 "
+                        "(미검증 구간에 왕복 특가가 존재할 수 있음 — 전수 확인은 verify_all_roundtrip=True)."
+                    )
 
         snapshot.serpapi_calls_made = calls_made
         snapshot.price_changes = price_changes
@@ -551,3 +768,148 @@ class FlightMatrixService:
             for p in best_per_window:
                 p.delta_from_cheapest_krw = p.total_price_krw - cheapest
         return best_per_window[: max(1, top_k)]
+
+    def query_unified_fares(
+        self,
+        snapshot: FlightMatrixSnapshot,
+        *,
+        min_nights: int | None = None,
+        max_nights: int | None = None,
+        max_total_krw: int | None = None,
+        ticketing_types: list[str] | None = None,
+        include_card_discounts: bool = True,
+        same_airline_only: bool = False,
+        include_airlines: list[str] | None = None,
+        exclude_airlines: list[str] | None = None,
+        exclude_outbound_dates: list[str] | None = None,
+        exclude_return_dates: list[str] | None = None,
+        top_k: int = 10,
+    ) -> dict[str, Any]:
+        """Combine one-way split + round-trip (Google/Naver) fares locally with 0 API calls."""
+        eff_min = min_nights if min_nights is not None else snapshot.min_nights
+        eff_max = (
+            max_nights
+            if max_nights is not None
+            else (snapshot.max_nights or (snapshot.range_end - snapshot.range_start).days)
+        )
+        type_filter = {t.strip().lower() for t in (ticketing_types or []) if t.strip()}
+        inc_set = {a.strip().lower() for a in (include_airlines or []) if a.strip()}
+        exc_set = {a.strip().lower() for a in (exclude_airlines or []) if a.strip()}
+        exc_out = set(exclude_outbound_dates or [])
+        exc_ret = set(exclude_return_dates or [])
+
+        def _airlines_ok(airlines: list[str]) -> bool:
+            if not inc_set and not exc_set:
+                return True
+            if not airlines:
+                return not bool(inc_set)
+            low_list = [a.strip().lower() for a in airlines if a.strip()]
+            if inc_set and not any(tok in al for al in low_list for tok in inc_set):
+                return False
+            if exc_set and any(tok in al for al in low_list for tok in exc_set):
+                return False
+            return True
+
+        all_fares: list[UnifiedFlightFare] = []
+
+        # 1. One-way split pairs from matrix
+        ow_pairs = self.query_combinations(
+            snapshot,
+            min_nights=eff_min,
+            max_nights=eff_max,
+            max_total_krw=max_total_krw,
+            same_airline_only=same_airline_only,
+            include_airlines=include_airlines,
+            exclude_airlines=exclude_airlines,
+            exclude_outbound_dates=exclude_outbound_dates,
+            exclude_return_dates=exclude_return_dates,
+            top_k=500,
+        )
+        for p in ow_pairs:
+            t_type = "oneway_split_same" if p.same_airline else "oneway_split_cross"
+            if type_filter and t_type not in type_filter:
+                continue
+            o, r = p.outbound, p.inbound
+            out_fno = f" {o.flight_number}" if o.flight_number else ""
+            ret_fno = f" {r.flight_number}" if r.flight_number else ""
+            airlines = list(dict.fromkeys([o.airline, r.airline]))
+            all_fares.append(
+                UnifiedFlightFare(
+                    outbound_date=p.outbound_date,
+                    return_date=p.return_date,
+                    nights=p.nights,
+                    ticketing_type=t_type,
+                    source_site="google_flights",
+                    payment_condition="unconditional",
+                    total_price_krw=p.total_price_krw,
+                    total_price_jpy=p.total_price_jpy,
+                    airlines=airlines,
+                    outbound_summary=f"{o.dep_airport} {o.dep_time}->{o.arr_airport} {o.arr_time} {o.airline}{out_fno} (₩{o.price_krw:,})",
+                    return_summary=f"{r.dep_airport} {r.dep_time}->{r.arr_airport} {r.arr_time} {r.airline}{ret_fno} (₩{r.price_krw:,})",
+                    return_detail_level="exact",
+                    stops=max(o.stops, r.stops),
+                )
+            )
+
+        # 2. Cached round-trip fares (Google Flights RT + Naver Flights RT)
+        for rt_list in snapshot.roundtrip_fares.values():
+            for f in rt_list:
+                if f.outbound_date.isoformat() in exc_out or f.return_date.isoformat() in exc_ret:
+                    continue
+                if f.nights < eff_min or f.nights > eff_max:
+                    continue
+                if max_total_krw is not None and f.total_price_krw > max_total_krw:
+                    continue
+                if type_filter and f.ticketing_type.lower() not in type_filter:
+                    continue
+                if not include_card_discounts and f.payment_condition == "card_discount":
+                    continue
+                if same_airline_only and len(set(a.lower() for a in f.airlines)) > 1:
+                    continue
+                if not _airlines_ok(f.airlines):
+                    continue
+                all_fares.append(f.model_copy())
+
+        # Deduplicate per (outbound_date, return_date, ticketing_type, payment_condition) keeping cheapest
+        dedup: dict[tuple[date, date, str, str], UnifiedFlightFare] = {}
+        for f in all_fares:
+            key = (f.outbound_date, f.return_date, f.ticketing_type, f.payment_condition)
+            prev = dedup.get(key)
+            if prev is None or f.total_price_krw < prev.total_price_krw:
+                dedup[key] = f
+
+        sorted_fares = sorted(
+            dedup.values(),
+            key=lambda f: (
+                f.total_price_krw,
+                0 if f.payment_condition == "unconditional" else 1,
+                -f.nights,
+                f.outbound_date,
+            ),
+        )
+        if sorted_fares:
+            cheapest = sorted_fares[0].total_price_krw
+            for f in sorted_fares:
+                f.delta_from_cheapest_krw = f.total_price_krw - cheapest
+
+        best_uncond = next(
+            (f for f in sorted_fares if f.payment_condition == "unconditional"), None
+        )
+        best_cond = next(
+            (f for f in sorted_fares if f.payment_condition == "card_discount"), None
+        )
+        by_type: dict[str, UnifiedFlightFare] = {}
+        for f in sorted_fares:
+            if f.ticketing_type not in by_type:
+                by_type[f.ticketing_type] = f
+
+        return {
+            "fares": sorted_fares[: max(1, top_k)],
+            "best_unconditional": best_uncond,
+            "best_conditional": best_cond,
+            "by_ticketing_type": by_type,
+            "coverage": {
+                "verified_roundtrip_windows": snapshot.verified_roundtrip_windows,
+                "total_possible_windows": snapshot.total_possible_windows or len(ow_pairs),
+            },
+        }

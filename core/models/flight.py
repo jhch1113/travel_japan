@@ -50,6 +50,8 @@ class FlightOffer(BaseModel):
     extensions: list[str] = Field(default_factory=list)
     booking_url: str | None = None
     from_cache: bool = False
+    ticketing_type: str = "google_roundtrip"
+    deep_search: bool = False
 
 
 class FlightPriceInsights(BaseModel):
@@ -213,6 +215,29 @@ class FlightMatrixPair(BaseModel):
     delta_from_cheapest_krw: int = 0
 
 
+class UnifiedFlightFare(BaseModel):
+    """Normalized flight fare across ticketing types and booking sites."""
+
+    outbound_date: date
+    return_date: date
+    nights: int
+    ticketing_type: str  # "oneway_split_same" | "oneway_split_cross" | "google_roundtrip" | "naver_roundtrip"
+    source_site: str  # "google_flights" | "naver_flights"
+    payment_condition: str = "unconditional"  # "unconditional" | "card_discount"
+    payment_note: str | None = None
+    baggage_note: str | None = None
+    total_price_krw: int
+    total_price_jpy: int
+    airlines: list[str] = Field(default_factory=list)
+    outbound_summary: str = ""
+    return_summary: str | None = None
+    return_detail_level: str = "exact"  # "exact" | "server_filtered"
+    stops: int = 0
+    booking_url: str | None = None
+    from_cache: bool = False
+    delta_from_cheapest_krw: int = 0
+
+
 class FlightMatrixSnapshot(BaseModel):
     """Persisted one-way split flight matrix JSON (`O(M+N)` calls covering all `M×N` combos)."""
 
@@ -226,6 +251,7 @@ class FlightMatrixSnapshot(BaseModel):
     max_nights: int | None = None
     adults: int = 1
     nonstop_only: bool = True
+    deep_search: bool = False
     outbound_times: str | None = None
     return_times: str | None = None
     jpy_to_krw_rate: float
@@ -233,9 +259,12 @@ class FlightMatrixSnapshot(BaseModel):
     serpapi_calls_planned: int = 0
     serpapi_cache_hits: int = 0
     serpapi_calls_made: int = 0
+    verified_roundtrip_windows: int = 0
+    total_possible_windows: int = 0
     json_path: str | None = None
     outbound_days: dict[str, FlightMatrixDaySnapshot] = Field(default_factory=dict)
     return_days: dict[str, FlightMatrixDaySnapshot] = Field(default_factory=dict)
+    roundtrip_fares: dict[str, list[UnifiedFlightFare]] = Field(default_factory=dict)
     price_changes: list[dict[str, object]] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
