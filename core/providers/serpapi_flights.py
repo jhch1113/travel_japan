@@ -495,7 +495,7 @@ class SerpApiFlightsProvider:
                     cache_key,
                     "serpapi_google_flights_v1",
                     cached_payload,
-                    ttl_seconds=self.settings.cache_ttl_seconds,
+                    ttl_seconds=self.settings.flight_cache_ttl_seconds,
                 )
             finally:
                 if owns_client:
@@ -716,7 +716,7 @@ class SerpApiFlightsProvider:
                     cache_key,
                     "serpapi_google_flights_oneway_v1",
                     cached_payload,
-                    ttl_seconds=self.settings.cache_ttl_seconds,
+                    ttl_seconds=self.settings.flight_cache_ttl_seconds,
                 )
             finally:
                 if owns_client:

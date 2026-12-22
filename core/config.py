@@ -38,6 +38,9 @@ class AppSettings(BaseSettings):
     cache_ttl_seconds: int = Field(
         default=21600, ge=0, alias="STAYFINDER_CACHE_TTL_SECONDS"
     )
+    flight_cache_ttl_seconds: int = Field(
+        default=3600, ge=0, alias="STAYFINDER_FLIGHT_CACHE_TTL_SECONDS"
+    )
     overpass_ttl_seconds: int = Field(
         default=2592000, ge=0, alias="STAYFINDER_OVERPASS_TTL_SECONDS"
     )

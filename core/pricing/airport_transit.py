@@ -314,3 +314,49 @@ def estimate_airport_transit(
         roundtrip_krw=rt_krw,
         oneway_minutes=avg_min,
     )
+
+
+def format_stay_airport_access(
+    city: str | None,
+    *,
+    area_name: str | None = None,
+    lat: float | None = None,
+    lng: float | None = None,
+    jpy_to_krw_rate: float = 8.31,
+) -> str | None:
+    """Return a compact 1-line airport access summary for a stay (0 API calls)."""
+    if not city:
+        return None
+    city_key = city.strip().lower()
+    airports: tuple[str, ...]
+    if city_key == "tokyo":
+        airports = ("NRT", "HND")
+    elif city_key in {"osaka", "kyoto"}:
+        airports = ("KIX",)
+    elif city_key == "fukuoka":
+        airports = ("FUK",)
+    elif city_key == "sapporo":
+        airports = ("CTS",)
+    elif city_key == "okinawa":
+        airports = ("OKA",)
+    elif city_key == "nagoya":
+        airports = ("NGO",)
+    else:
+        return None
+
+    parts: list[str] = []
+    for ap in airports:
+        est = estimate_airport_transit(
+            ap,
+            city_key,
+            area_name=area_name,
+            lat=lat,
+            lng=lng,
+            mode="express",
+            jpy_to_krw_rate=jpy_to_krw_rate,
+        )
+        if est is None:
+            continue
+        k_krw = int(round(est.roundtrip_krw / 1000.0))
+        parts.append(f"{ap} {est.oneway_minutes}분(왕복₩{k_krw}k)")
+    return " / ".join(parts) if parts else None

@@ -34,7 +34,7 @@ from core.providers.serpapi_flights import (
     resolve_arrival_meta,
 )
 
-NAVER_CACHE_TTL_SECONDS = 21600  # 6 hours
+NAVER_CACHE_TTL_SECONDS = 3600  # 1 hour (flights change rapidly)
 
 _CARD_DISCOUNT_RE = re.compile(
     r"(카드\s*할인|삼성\s*카드|현대\s*카드|신한\s*카드|KB\s*국민|국민\s*카드|롯데\s*카드|우리\s*카드|하나\s*카드|NH\s*농협|농협\s*카드|BC\s*카드|네이버\s*페이|간편\s*결제\s*할인|제휴\s*카드)",
@@ -479,6 +479,7 @@ class NaverFlightsBrowserProvider:
         outbound_times: str | None = None,
         return_times: str | None = None,
         include_card_discounts: bool = True,
+        nonstop_only: bool = True,
         jpy_to_krw_rate: float = 8.31,
         from_cache: bool = False,
         max_offers: int = 5,
@@ -486,6 +487,9 @@ class NaverFlightsBrowserProvider:
         nights = max(1, (return_date - outbound_date).days)
         fares: list[UnifiedFlightFare] = []
         for rec in records:
+            stops = int(rec.get("stops") or 0)
+            if nonstop_only and stops > 0:
+                continue
             pay_cond = str(rec.get("payment_condition") or "unconditional")
             if not include_card_discounts and pay_cond == "card_discount":
                 continue
@@ -551,35 +555,92 @@ class NaverFlightsBrowserProvider:
 
         Returns `(fares, from_cache, note_or_error)`.
         """
+        batch = await self.search_roundtrip_windows(
+            windows=[(outbound_date, return_date)],
+            city=city,
+            origin=origin,
+            arrival_id=arrival_id,
+            adults=adults,
+            nonstop_only=nonstop_only,
+            outbound_times=outbound_times,
+            return_times=return_times,
+            include_card_discounts=include_card_discounts,
+            jpy_to_krw_rate=jpy_to_krw_rate,
+            max_offers=max_offers,
+            force_refresh=force_refresh,
+            mock=mock,
+        )
+        key = f"{outbound_date.isoformat()}~{return_date.isoformat()}"
+        item = batch.get(key) or {"fares": [], "from_cache": False, "note": None}
+        return item["fares"], item["from_cache"], item["note"]
+
+    async def search_roundtrip_windows(
+        self,
+        *,
+        windows: list[tuple[date, date]],
+        city: str = "tokyo",
+        origin: str = "ICN,GMP",
+        arrival_id: str | None = None,
+        adults: int = 1,
+        nonstop_only: bool = True,
+        outbound_times: str | None = None,
+        return_times: str | None = None,
+        include_card_discounts: bool = True,
+        jpy_to_krw_rate: float = 8.31,
+        max_offers: int = 5,
+        force_refresh: bool = False,
+        mock: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Search multiple Naver Flights round-trip windows using ONE Chrome session (0 SerpApi calls)."""
+        if not windows:
+            return {}
+
         norm_origin = normalize_origin_code(origin)
         arr_meta = resolve_arrival_meta(city, arrival_id)
         eff_dest = arr_meta["arrival_id"]
-        url = build_naver_flights_url(
-            origin=norm_origin,
-            city=city,
-            outbound_date=outbound_date,
-            return_date=return_date,
-            adults=adults,
-            nonstop_only=nonstop_only,
-            arrival_id=eff_dest,
-        )
+        ttl_sec = int(getattr(self.settings, "flight_cache_ttl_seconds", NAVER_CACHE_TTL_SECONDS))
 
-        cache_key = self.cache_key_for(
-            origin=norm_origin,
-            destination=eff_dest,
-            outbound_date=outbound_date,
-            return_date=return_date,
-            adults=adults,
-            nonstop_only=nonstop_only,
-        )
+        results: dict[str, dict[str, Any]] = {}
+        pending: list[tuple[date, date, str, str, str]] = []
 
-        if mock:
-            raw_records = None if force_refresh else self.cache.get(cache_key)
-            from_cache = raw_records is not None
-            if raw_records is None:
+        for out_d, ret_d in windows:
+            win_key = f"{out_d.isoformat()}~{ret_d.isoformat()}"
+            url = build_naver_flights_url(
+                origin=norm_origin,
+                city=city,
+                outbound_date=out_d,
+                return_date=ret_d,
+                adults=adults,
+                nonstop_only=nonstop_only,
+                arrival_id=eff_dest,
+            )
+            cache_key = self.cache_key_for(
+                origin=norm_origin,
+                destination=eff_dest,
+                outbound_date=out_d,
+                return_date=ret_d,
+                adults=adults,
+                nonstop_only=nonstop_only,
+            )
+            cached_records = None if force_refresh else self.cache.get(cache_key)
+            if isinstance(cached_records, list):
+                fares = self._filter_and_convert(
+                    cached_records,
+                    outbound_date=out_d,
+                    return_date=ret_d,
+                    outbound_times=outbound_times,
+                    return_times=return_times,
+                    include_card_discounts=include_card_discounts,
+                    nonstop_only=nonstop_only,
+                    jpy_to_krw_rate=jpy_to_krw_rate,
+                    from_cache=True,
+                    max_offers=max_offers,
+                )
+                results[win_key] = {"fares": fares, "from_cache": True, "note": None}
+            elif mock:
                 raw_records = _build_mock_naver_flights(
-                    outbound_date=outbound_date,
-                    return_date=return_date,
+                    outbound_date=out_d,
+                    return_date=ret_d,
                     booking_url=url,
                     jpy_to_krw_rate=jpy_to_krw_rate,
                 )
@@ -587,43 +648,33 @@ class NaverFlightsBrowserProvider:
                     cache_key,
                     "naver_flights_rt_v1",
                     raw_records,
-                    ttl_seconds=NAVER_CACHE_TTL_SECONDS,
+                    ttl_seconds=ttl_sec,
                 )
-            fares = self._filter_and_convert(
-                raw_records if isinstance(raw_records, list) else [],
-                outbound_date=outbound_date,
-                return_date=return_date,
-                outbound_times=outbound_times,
-                return_times=return_times,
-                include_card_discounts=include_card_discounts,
-                jpy_to_krw_rate=jpy_to_krw_rate,
-                from_cache=from_cache,
-                max_offers=max_offers,
-            )
-            return fares, from_cache, None
+                fares = self._filter_and_convert(
+                    raw_records,
+                    outbound_date=out_d,
+                    return_date=ret_d,
+                    outbound_times=outbound_times,
+                    return_times=return_times,
+                    include_card_discounts=include_card_discounts,
+                    nonstop_only=nonstop_only,
+                    jpy_to_krw_rate=jpy_to_krw_rate,
+                    from_cache=False,
+                    max_offers=max_offers,
+                )
+                results[win_key] = {"fares": fares, "from_cache": False, "note": None}
+            else:
+                pending.append((out_d, ret_d, win_key, url, cache_key))
+
+        if not pending:
+            return results
 
         assert_personal_mode_allowed(ExecutionMode(self.settings.stayfinder_mode))
-
-        cached_records = None if force_refresh else self.cache.get(cache_key)
-        if isinstance(cached_records, list):
-            fares = self._filter_and_convert(
-                cached_records,
-                outbound_date=outbound_date,
-                return_date=return_date,
-                outbound_times=outbound_times,
-                return_times=return_times,
-                include_card_discounts=include_card_discounts,
-                jpy_to_krw_rate=jpy_to_krw_rate,
-                from_cache=True,
-                max_offers=max_offers,
-            )
-            return fares, True, None
 
         from playwright.async_api import async_playwright
 
         profile_mgr = BrowserProfileManager(self.settings.browser_profile_dir)
         profile_dir = profile_mgr.get_profile_dir("naver_flights")
-        raw_records: list[dict[str, Any]] = []
 
         async with async_playwright() as pw:
             context = await pw.chromium.launch_persistent_context(
@@ -655,81 +706,92 @@ class NaverFlightsBrowserProvider:
                         pass
 
                 page.on("response", _on_resp)
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                await page.wait_for_timeout(6000)
 
-                await guard_page_against_challenge(
-                    page,
-                    provider="naver_flights",
-                    allow_interactive_cli_prompt=self.allow_interactive_cli_prompt,
-                )
+                for out_d, ret_d, win_key, url, cache_key in pending:
+                    captured_payloads.clear()
+                    raw_records: list[dict[str, Any]] = []
+                    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    await page.wait_for_timeout(6000)
 
-                for payload in captured_payloads:
-                    raw_records.extend(
-                        extract_naver_flights_from_api_payload(
-                            payload,
-                            outbound_date=outbound_date,
-                            return_date=return_date,
-                            booking_url=url,
-                            jpy_to_krw_rate=jpy_to_krw_rate,
-                        )
+                    await guard_page_against_challenge(
+                        page,
+                        provider="naver_flights",
+                        allow_interactive_cli_prompt=self.allow_interactive_cli_prompt,
                     )
 
-                if not raw_records:
-                    card_texts: list[str] = await page.evaluate(
-                        """() => {
-                            const selectors = [
-                                "[class*='concurrent_ConcurrentItemContainer']",
-                                "[class*='indivisual_IndivisualItem']",
-                                "[class*='flight_item']",
-                                "li[class*='item']"
-                            ];
-                            const out = [];
-                            const seen = new Set();
-                            for (const sel of selectors) {
-                                for (const el of document.querySelectorAll(sel)) {
-                                    const txt = (el.innerText || "").replace(/\\s+/g, " ").trim();
-                                    if (!txt || txt.length < 25 || txt.length > 500 || seen.has(txt)) continue;
-                                    if (/(원|₩|￦)/.test(txt) && /\\d{1,2}:\\d{2}/.test(txt)) {
-                                        seen.add(txt);
-                                        out.push(txt);
+                    for payload in captured_payloads:
+                        raw_records.extend(
+                            extract_naver_flights_from_api_payload(
+                                payload,
+                                outbound_date=out_d,
+                                return_date=ret_d,
+                                booking_url=url,
+                                jpy_to_krw_rate=jpy_to_krw_rate,
+                            )
+                        )
+
+                    if not raw_records:
+                        card_texts: list[str] = await page.evaluate(
+                            """() => {
+                                const selectors = [
+                                    "[class*='concurrent_ConcurrentItemContainer']",
+                                    "[class*='indivisual_IndivisualItem']",
+                                    "[class*='flight_item']",
+                                    "li[class*='item']"
+                                ];
+                                const out = [];
+                                const seen = new Set();
+                                for (const sel of selectors) {
+                                    for (const el of document.querySelectorAll(sel)) {
+                                        const txt = (el.innerText || "").replace(/\\s+/g, " ").trim();
+                                        if (!txt || txt.length < 25 || txt.length > 500 || seen.has(txt)) continue;
+                                        if (/(원|₩|￦)/.test(txt) && /\\d{1,2}:\\d{2}/.test(txt)) {
+                                            seen.add(txt);
+                                            out.push(txt);
+                                        }
                                     }
+                                    if (out.length >= 20) break;
                                 }
-                                if (out.length >= 20) break;
-                            }
-                            return out;
-                        }"""
-                    )
-                    raw_records.extend(
-                        extract_naver_flights_from_dom_cards(
-                            card_texts,
-                            outbound_date=outbound_date,
-                            return_date=return_date,
-                            booking_url=url,
-                            jpy_to_krw_rate=jpy_to_krw_rate,
+                                return out;
+                            }"""
                         )
+                        raw_records.extend(
+                            extract_naver_flights_from_dom_cards(
+                                card_texts,
+                                outbound_date=out_d,
+                                return_date=ret_d,
+                                booking_url=url,
+                                jpy_to_krw_rate=jpy_to_krw_rate,
+                            )
+                        )
+
+                    self.cache.set(
+                        cache_key,
+                        "naver_flights_rt_v1",
+                        raw_records,
+                        ttl_seconds=ttl_sec,
                     )
+                    fares = self._filter_and_convert(
+                        raw_records,
+                        outbound_date=out_d,
+                        return_date=ret_d,
+                        outbound_times=outbound_times,
+                        return_times=return_times,
+                        include_card_discounts=include_card_discounts,
+                        nonstop_only=nonstop_only,
+                        jpy_to_krw_rate=jpy_to_krw_rate,
+                        from_cache=False,
+                        max_offers=max_offers,
+                    )
+                    note = (
+                        None
+                        if fares
+                        else "네이버 항공권에서 조건에 맞는 운임을 추출하지 못했습니다(딥링크로 직접 확인 권장)."
+                    )
+                    results[win_key] = {"fares": fares, "from_cache": False, "note": note}
             except ChallengeDetectedError:
                 raise
             finally:
                 await context.close()
 
-        self.cache.set(
-            cache_key,
-            "naver_flights_rt_v1",
-            raw_records,
-            ttl_seconds=NAVER_CACHE_TTL_SECONDS,
-        )
-        fares = self._filter_and_convert(
-            raw_records,
-            outbound_date=outbound_date,
-            return_date=return_date,
-            outbound_times=outbound_times,
-            return_times=return_times,
-            include_card_discounts=include_card_discounts,
-            jpy_to_krw_rate=jpy_to_krw_rate,
-            from_cache=False,
-            max_offers=max_offers,
-        )
-        note = None if fares else "네이버 항공권에서 조건에 맞는 운임을 추출하지 못했습니다(딥링크로 직접 확인 권장)."
-        return fares, False, note
+        return results

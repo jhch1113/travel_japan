@@ -1053,7 +1053,6 @@ def flight_matrix_cmd(
                 day_table.add_row(label, iso, p_str, d_str, escape(top_str))
         console.print(day_table)
 
-        pairs = svc.query_combinations(snap, top_k=top_k)
         unified = svc.query_unified_fares(
             snap,
             target_area=target_area,
@@ -1061,27 +1060,29 @@ def flight_matrix_cmd(
             require_checked_baggage=checked_baggage,
             top_k=top_k,
         )
-        combo_table = Table(title=f"로컬 조합 상위 {len(pairs)}개 (API 추가 호출 0회)")
+        u_fares = unified.get("fares") or []
+        combo_table = Table(
+            title=f"통합 최저가 상위 {len(u_fares)}개 (교통:{transit_mode}, 수하물:{'15kg' if checked_baggage else '기본'}, API 추가 호출 0회)"
+        )
         combo_table.add_column("일정 (박수)", style="cyan")
-        combo_table.add_column("합산 왕복가", justify="right", style="bold green")
-        combo_table.add_column("가는 편")
-        combo_table.add_column("오는 편")
-        combo_table.add_column("동일항공사")
-        for p in pairs:
-            o, r = p.outbound, p.inbound
+        combo_table.add_column("발권유형 / 결제")
+        combo_table.add_column("항공가", justify="right")
+        combo_table.add_column("공항교통", justify="right")
+        combo_table.add_column("수하물", justify="right")
+        combo_table.add_column("실총액", justify="right", style="bold green")
+        combo_table.add_column("항공사 / 리스크")
+        for f in u_fares:
+            pay_lbl = f"카드({f.payment_note})" if f.payment_condition == "card_discount" else "일반"
+            risk_lbl = f" [{f.risk_tag}]" if f.risk_tag else ""
+            eff_krw = f.effective_total_krw if f.effective_total_krw is not None else f.total_price_krw
             combo_table.add_row(
-                f"{p.outbound_date} ~ {p.return_date}\n({p.nights}박)",
-                f"₩{p.total_price_krw:,}",
-                escape(f"{o.airline} {o.flight_number or ''}\n{o.dep_airport} {o.dep_time}→{o.arr_airport} {o.arr_time} (₩{o.price_krw:,})"),
-                escape(f"{r.airline} {r.flight_number or ''}\n{r.dep_airport} {r.dep_time}→{r.arr_airport} {r.arr_time} (₩{r.price_krw:,})"),
-                "동일" if p.same_airline else "교차",
-            )
-        if unified.get("fares"):
-            top_u = unified["fares"][0]
-            console.print(
-                f"실결제 체감 1위(교통·수하물 반영): {top_u.outbound_date}~{top_u.return_date} "
-                f"항공 ₩{top_u.total_price_krw:,} + 교통 ₩{top_u.transit_rt_krw:,} + 수하물 ₩{top_u.baggage_addon_krw:,} "
-                f"= ₩{top_u.effective_total_krw:,}"
+                f"{f.outbound_date}~{f.return_date} ({f.nights}박)",
+                escape(f"{f.ticketing_type}\n{pay_lbl}"),
+                f"₩{f.total_price_krw:,}",
+                f"₩{f.transit_rt_krw:,}" if f.transit_rt_krw else "-",
+                f"₩{f.baggage_addon_krw:,}" if f.baggage_addon_krw else "-",
+                f"₩{eff_krw:,}",
+                escape(f"{', '.join(f.airlines)}{risk_lbl}"),
             )
         console.print(combo_table)
 

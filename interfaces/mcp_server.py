@@ -26,6 +26,7 @@ from core.models.query import (
     load_preset_yaml,
 )
 from core.pipeline.exporter import render_markdown_report
+from core.pricing.airport_transit import format_stay_airport_access
 from core.pricing.fx_rate import fetch_live_jpy_to_krw_rate
 from core.providers.airbnb_browser import AirbnbBrowserProvider
 from core.providers.rakuten_global_browser import RakutenGlobalBrowserProvider
@@ -213,7 +214,9 @@ def _hhmm(time_str: str) -> str:
     return s[:5]
 
 
-def _compact_stay(stay: Any) -> dict[str, Any]:
+def _compact_stay(
+    stay: Any, *, city: str | None = None, fx_rate: float = 8.31
+) -> dict[str, Any]:
     """Token-efficient projection of `MergedStay` preserving all decision-relevant facts."""
     platform_prices: dict[str, int] = {}
     login_contexts: set[str] = set()
@@ -249,6 +252,13 @@ def _compact_stay(stay: Any) -> dict[str, Any]:
             "conv_400m": nb.convenience_count_within_400m or None,
             "mart_400m": nb.supermarket_count_within_400m or None,
             "hub_match": True if nb.priority_hub_matched else None,
+            "airport_access": format_stay_airport_access(
+                city,
+                area_name=stay.area_name,
+                lat=getattr(stay, "lat", None),
+                lng=getattr(stay, "lng", None),
+                jpy_to_krw_rate=fx_rate,
+            ),
             "location_precision": (
                 stay.location_precision.value
                 if stay.location_precision.value != "exact"
@@ -496,11 +506,23 @@ async def search_stays(
             ),
             "provider_statuses": statuses_out,
             "top_stays": [
-                s.model_dump(mode="json") if verbose else _compact_stay(s)
+                s.model_dump(mode="json")
+                if verbose
+                else _compact_stay(
+                    s,
+                    city=report.query.location.city,
+                    fx_rate=report.query.jpy_to_krw_rate,
+                )
                 for s in shown_rec
             ],
             "review_unknown_stays": [
-                s.model_dump(mode="json") if verbose else _compact_stay(s)
+                s.model_dump(mode="json")
+                if verbose
+                else _compact_stay(
+                    s,
+                    city=report.query.location.city,
+                    fx_rate=report.query.jpy_to_krw_rate,
+                )
                 for s in shown_unk
             ]
             if show_unknown
@@ -968,6 +990,26 @@ def _compact_matrix_pair(pair: Any) -> dict[str, Any]:
     )
 
 
+def _mini_unified_fare(fare: Any) -> dict[str, Any]:
+    """Ultra-compact fare pointer for summary buckets to avoid 3–4× duplication."""
+    return _strip_none(
+        {
+            "dates": f"{fare.outbound_date.isoformat()}~{fare.return_date.isoformat()}",
+            "krw": fare.total_price_krw,
+            "eff_krw": (
+                fare.effective_total_krw
+                if (fare.effective_total_krw is not None and fare.effective_total_krw != fare.total_price_krw)
+                else None
+            ),
+            "type": fare.ticketing_type,
+            "site": fare.source_site,
+            "pay": fare.payment_condition,
+            "pay_note": fare.payment_note,
+            "airlines": fare.airlines or None,
+        }
+    )
+
+
 def _compact_unified_fare(fare: Any) -> dict[str, Any]:
     return _strip_none(
         {
@@ -1070,28 +1112,31 @@ def _compact_matrix_report(
             "price_changes": snap.price_changes or None,
             "outbound_days": out_summary,
             "return_days": ret_summary,
-            "top_combinations": [_compact_matrix_pair(p) for p in pairs] or None,
+            "top_combinations": (
+                [_compact_matrix_pair(p) for p in pairs] if not unified else None
+            ) or None,
             "unified_top": (
                 [_compact_unified_fare(f) for f in unified["fares"]]
                 if unified and unified.get("fares")
                 else None
             ),
             "best_unconditional": (
-                _compact_unified_fare(unified["best_unconditional"])
+                _mini_unified_fare(unified["best_unconditional"])
                 if unified and unified.get("best_unconditional")
                 else None
             ),
             "best_conditional": (
-                _compact_unified_fare(unified["best_conditional"])
+                _mini_unified_fare(unified["best_conditional"])
                 if unified and unified.get("best_conditional")
                 else None
             ),
             "by_type": (
-                {k: _compact_unified_fare(v) for k, v in unified["by_ticketing_type"].items()}
+                {k: _mini_unified_fare(v) for k, v in unified["by_ticketing_type"].items()}
                 if unified and unified.get("by_ticketing_type")
                 else None
             ),
             "coverage": unified.get("coverage") if unified else None,
+            "freshness": unified.get("freshness") if unified else None,
             "notes": snap.notes or None,
         }
     )
@@ -1116,6 +1161,9 @@ async def build_flight_matrix(
     verify_roundtrip_top_k: int = 0,
     verify_all_roundtrip: bool = False,
     include_naver: bool = False,
+    target_area: str | None = None,
+    transit_mode: str = "express",
+    require_checked_baggage: bool = False,
     use_live_fx: bool = True,
     dry_run: bool = True,
     force_refresh: bool = False,
@@ -1160,8 +1208,14 @@ async def build_flight_matrix(
     )
     pairs = [] if dry_run else svc.query_combinations(snap, top_k=max(1, min(top_k, 20)))
     unified = (
-        svc.query_unified_fares(snap, top_k=max(1, min(top_k, 20)))
-        if (not dry_run and snap.roundtrip_fares)
+        svc.query_unified_fares(
+            snap,
+            target_area=target_area,
+            transit_mode=transit_mode,
+            require_checked_baggage=require_checked_baggage,
+            top_k=max(1, min(top_k, 20)),
+        )
+        if (not dry_run and (snap.roundtrip_fares or target_area or require_checked_baggage))
         else None
     )
     return _compact_matrix_report(snap, pairs, unified=unified, verbose=verbose)
@@ -1199,18 +1253,6 @@ async def query_flight_matrix(
 
     snap = svc.load_matrix(matrix_id)
     eff_k = max(1, min(top_k, 25))
-    pairs = svc.query_combinations(
-        snap,
-        min_nights=min_nights,
-        max_nights=max_nights,
-        max_total_krw=max_total_krw,
-        same_airline_only=same_airline_only,
-        include_airlines=include_airlines,
-        exclude_airlines=exclude_airlines,
-        exclude_outbound_dates=exclude_outbound_dates,
-        exclude_return_dates=exclude_return_dates,
-        top_k=eff_k,
-    )
     unified = svc.query_unified_fares(
         snap,
         min_nights=min_nights,
@@ -1233,23 +1275,22 @@ async def query_flight_matrix(
         {
             "matrix_id": snap.matrix_id,
             "route": f"{snap.origin} -> {snap.destination}",
-            "updated_at": snap.updated_at.isoformat(),
+            "freshness": unified.get("freshness"),
             "serpapi_calls_made": 0,
             "count": len(unified["fares"]),
-            "combinations": [_compact_matrix_pair(p) for p in pairs] if not snap.roundtrip_fares else None,
             "unified_fares": [_compact_unified_fare(f) for f in unified["fares"]],
             "best_unconditional": (
-                _compact_unified_fare(unified["best_unconditional"])
+                _mini_unified_fare(unified["best_unconditional"])
                 if unified.get("best_unconditional")
                 else None
             ),
             "best_conditional": (
-                _compact_unified_fare(unified["best_conditional"])
+                _mini_unified_fare(unified["best_conditional"])
                 if unified.get("best_conditional")
                 else None
             ),
             "by_type": {
-                k: _compact_unified_fare(v) for k, v in unified["by_ticketing_type"].items()
+                k: _mini_unified_fare(v) for k, v in unified["by_ticketing_type"].items()
             },
             "coverage": unified.get("coverage"),
         }
@@ -1263,6 +1304,7 @@ async def search_naver_flights(
     arrival_id: str | None = None,
     outbound_date: str = "2027-01-03",
     return_date: str = "2027-01-09",
+    windows: list[str] | None = None,
     adults: int = 1,
     nonstop_only: bool = True,
     outbound_times: str | None = None,
@@ -1272,16 +1314,28 @@ async def search_naver_flights(
     force_refresh: bool = False,
     mock: bool = False,
 ) -> dict[str, Any]:
-    """[local_personal · SerpApi 0회] 네이버 항공권 왕복 최저가(일반/카드할인 분리) 로컬 조회."""
+    """[local_personal · SerpApi 0회] 네이버 항공권 왕복 최저가 조회(windows 배치 지원, 일반/카드할인 분리)."""
     from core.providers.naver_flights_browser import NaverFlightsBrowserProvider
 
-    try:
-        out_d = date.fromisoformat(outbound_date)
-        ret_d = date.fromisoformat(return_date)
-    except ValueError as exc:
-        raise ValueError("outbound_date/return_date 형식이 올바르지 않습니다(YYYY-MM-DD).") from exc
-    if ret_d <= out_d:
-        raise ValueError("return_date는 outbound_date 이후 날짜여야 합니다.")
+    parsed_windows: list[tuple[date, date]] = []
+    if windows:
+        for w_str in windows[:8]:
+            if "~" not in w_str:
+                raise ValueError(f"windows 항목 형식은 YYYY-MM-DD~YYYY-MM-DD 입니다: {w_str}")
+            a, b = w_str.split("~", 1)
+            od, rd = date.fromisoformat(a.strip()), date.fromisoformat(b.strip())
+            if rd <= od:
+                raise ValueError(f"귀국일은 출발일 이후여야 합니다: {w_str}")
+            parsed_windows.append((od, rd))
+    else:
+        try:
+            out_d = date.fromisoformat(outbound_date)
+            ret_d = date.fromisoformat(return_date)
+        except ValueError as exc:
+            raise ValueError("outbound_date/return_date 형식이 올바르지 않습니다(YYYY-MM-DD).") from exc
+        if ret_d <= out_d:
+            raise ValueError("return_date는 outbound_date 이후 날짜여야 합니다.")
+        parsed_windows.append((out_d, ret_d))
 
     settings = get_settings()
     cache = SQLiteCache(settings.cache_db_path)
@@ -1290,12 +1344,11 @@ async def search_naver_flights(
         fx_rate, _ = await fetch_live_jpy_to_krw_rate(cache, fallback_rate=settings.jpy_to_krw_rate)
 
     prov = NaverFlightsBrowserProvider(settings, cache, allow_interactive_cli_prompt=False)
-    fares, from_cache, note = await prov.search_roundtrip_window(
+    batch = await prov.search_roundtrip_windows(
+        windows=parsed_windows,
         city=city,
         origin=origin,
         arrival_id=arrival_id,
-        outbound_date=out_d,
-        return_date=ret_d,
         adults=max(1, min(adults, 9)),
         nonstop_only=nonstop_only,
         outbound_times=outbound_times,
@@ -1306,24 +1359,61 @@ async def search_naver_flights(
         force_refresh=force_refresh,
         mock=mock,
     )
-    if fares:
-        cheapest = fares[0].total_price_krw
-        for f in fares:
-            f.delta_from_cheapest_krw = f.total_price_krw - cheapest
-    best_uncond = next((f for f in fares if f.payment_condition == "unconditional"), None)
-    best_cond = next((f for f in fares if f.payment_condition == "card_discount"), None)
+
+    if len(parsed_windows) == 1:
+        out_d, ret_d = parsed_windows[0]
+        wk = f"{out_d.isoformat()}~{ret_d.isoformat()}"
+        item = batch.get(wk) or {"fares": [], "from_cache": False, "note": None}
+        fares = item["fares"]
+        if fares:
+            cheapest = fares[0].total_price_krw
+            for f in fares:
+                f.delta_from_cheapest_krw = f.total_price_krw - cheapest
+        best_uncond = next((f for f in fares if f.payment_condition == "unconditional"), None)
+        best_cond = next((f for f in fares if f.payment_condition == "card_discount"), None)
+        return _strip_none(
+            {
+                "city": city.lower(),
+                "dates": wk,
+                "nights": (ret_d - out_d).days,
+                "from_cache": True if item["from_cache"] else None,
+                "serpapi_calls_made": 0,
+                "count": len(fares),
+                "best_unconditional": _mini_unified_fare(best_uncond) if best_uncond else None,
+                "best_conditional": _mini_unified_fare(best_cond) if best_cond else None,
+                "fares": [_compact_unified_fare(f) for f in fares],
+                "note": item["note"],
+            }
+        )
+
+    batch_out: list[dict[str, Any]] = []
+    for wk, item in batch.items():
+        fares = item["fares"]
+        if fares:
+            cheapest = fares[0].total_price_krw
+            for f in fares:
+                f.delta_from_cheapest_krw = f.total_price_krw - cheapest
+        best_uncond = next((f for f in fares if f.payment_condition == "unconditional"), None)
+        best_cond = next((f for f in fares if f.payment_condition == "card_discount"), None)
+        batch_out.append(
+            _strip_none(
+                {
+                    "dates": wk,
+                    "from_cache": True if item["from_cache"] else None,
+                    "count": len(fares),
+                    "best_unconditional": _mini_unified_fare(best_uncond) if best_uncond else None,
+                    "best_conditional": _mini_unified_fare(best_cond) if best_cond else None,
+                    "fares": [_compact_unified_fare(f) for f in fares],
+                    "note": item["note"],
+                }
+            )
+        )
     return _strip_none(
         {
             "city": city.lower(),
-            "dates": f"{out_d.isoformat()}~{ret_d.isoformat()}",
-            "nights": (ret_d - out_d).days,
-            "from_cache": True if from_cache else None,
             "serpapi_calls_made": 0,
-            "count": len(fares),
-            "best_unconditional": _compact_unified_fare(best_uncond) if best_uncond else None,
-            "best_conditional": _compact_unified_fare(best_cond) if best_cond else None,
-            "fares": [_compact_unified_fare(f) for f in fares],
-            "note": note,
+            "window_count": len(batch_out),
+            "windows": batch_out,
         }
     )
 
@@ -1439,6 +1529,13 @@ async def search_rakuten_global(
                         ),
                         "station": o.parsed_station_name,
                         "walk_min": o.parsed_station_walk_minutes,
+                        "airport_access": format_stay_airport_access(
+                            city_low,
+                            area_name=o.area_name,
+                            lat=getattr(o, "lat", None),
+                            lng=getattr(o, "lng", None),
+                            jpy_to_krw_rate=fx_rate,
+                        ),
                         "from_cache": (
                             True if (verbose and o.from_cache) else None
                         ),

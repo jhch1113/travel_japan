@@ -5,7 +5,7 @@ Zero dependencies on `interfaces/` or UI frameworks.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any
 
 import httpx
@@ -77,6 +77,8 @@ class TripPlannerService:
         except Exception:  # noqa: BLE001
             return matched
 
+        now_utc = datetime.now(timezone.utc)
+        ttl_sec = int(getattr(self.settings, "flight_cache_ttl_seconds", 3600))
         req_out_t = outbound_times or None
         req_ret_t = return_times or None
         for entry in saved_list:
@@ -97,48 +99,69 @@ class TripPlannerService:
             ):
                 continue
 
+            # Enforce flight TTL so stale matrix JSONs are NOT silently reused as live
+            snap_dt = snap.updated_at
+            if snap_dt.tzinfo is None:
+                snap_dt = snap_dt.replace(tzinfo=timezone.utc)
+            if (now_utc - snap_dt).total_seconds() > ttl_sec:
+                continue
+
+            unified = self.matrix_service.query_unified_fares(
+                snap,
+                max_total_krw=max_flight_price_krw,
+                include_card_discounts=False,
+                transit_mode="none",
+                sort_by_effective=False,
+                top_k=500,
+            )
+            best_by_pair: dict[tuple[str, str], Any] = {}
+            for fare in unified["fares"]:
+                pk = (fare.outbound_date.isoformat(), fare.return_date.isoformat())
+                prev = best_by_pair.get(pk)
+                if prev is None or fare.total_price_krw < prev.total_price_krw:
+                    best_by_pair[pk] = fare
+
             for st in stays:
                 ci_key = st.checkin.isoformat()
                 if ci_key in matched:
                     continue
-                out_day = snap.outbound_days.get(ci_key)
-                ret_day = snap.return_days.get(st.checkout.isoformat())
-                if (
-                    out_day is None
-                    or ret_day is None
-                    or out_day.status not in {"ok", "cached"}
-                    or ret_day.status not in {"ok", "cached"}
-                    or not out_day.offers
-                    or not ret_day.offers
-                ):
+                co_key = st.checkout.isoformat()
+                best_fare = best_by_pair.get((ci_key, co_key))
+                if best_fare is None:
                     continue
-
-                best_pair: tuple[int, Any, Any] | None = None
-                for o_leg in out_day.offers:
-                    for r_leg in ret_day.offers:
-                        tot = o_leg.price_krw + r_leg.price_krw
-                        if max_flight_price_krw is not None and tot > max_flight_price_krw:
-                            continue
-                        if best_pair is None or tot < best_pair[0]:
-                            best_pair = (tot, o_leg, r_leg)
-
-                if best_pair is None:
-                    continue
-                tot_krw, o_leg, r_leg = best_pair
-                airlines = list(dict.fromkeys([o_leg.airline, r_leg.airline]))
-                dur_sum = (
-                    (o_leg.duration_min + r_leg.duration_min)
-                    if (o_leg.duration_min is not None and r_leg.duration_min is not None)
-                    else None
-                )
+                dur_sum: int | None = None
+                if best_fare.ticketing_type.startswith("oneway_split"):
+                    od_day = snap.outbound_days.get(ci_key)
+                    rd_day = snap.return_days.get(co_key)
+                    if od_day and rd_day and od_day.offers and rd_day.offers:
+                        o_match = next(
+                            (
+                                lg
+                                for lg in od_day.offers
+                                if lg.airline == best_fare.airlines[0]
+                            ),
+                            od_day.offers[0],
+                        )
+                        r_match = next(
+                            (
+                                lg
+                                for lg in rd_day.offers
+                                if lg.airline == best_fare.airlines[-1]
+                            ),
+                            rd_day.offers[0],
+                        )
+                        if o_match.duration_min is not None and r_match.duration_min is not None:
+                            dur_sum = o_match.duration_min + r_match.duration_min
                 matched[ci_key] = {
-                    "price_krw": tot_krw,
-                    "price_jpy": o_leg.price_jpy + r_leg.price_jpy,
-                    "airline": " / ".join(airlines),
-                    "stops": 0 if nonstop_only else max(o_leg.stops, r_leg.stops),
+                    "price_krw": best_fare.total_price_krw,
+                    "price_jpy": best_fare.total_price_jpy,
+                    "airline": " / ".join(best_fare.airlines),
+                    "stops": 0 if nonstop_only else best_fare.stops,
                     "duration_min": dur_sum,
-                    "arr_airport": o_leg.arr_airport,
-                    "dep_return_airport": r_leg.dep_airport,
+                    "arr_airport": best_fare.arrival_airport,
+                    "dep_return_airport": best_fare.return_airport,
+                    "ticketing_type": best_fare.ticketing_type,
+                    "source_site": best_fare.source_site,
                     "matrix_id": snap.matrix_id,
                 }
             if len(matched) == len(stays):
@@ -651,13 +674,16 @@ class TripPlannerService:
             if w.combined_total_krw is not None:
                 w.true_trip_total_krw = w.combined_total_krw + (w.airport_transit_rt_krw or 0)
 
-        combined_vals = [
-            w.combined_total_krw for w in windows if w.combined_total_krw is not None
+        true_vals = [
+            (w.true_trip_total_krw if w.true_trip_total_krw is not None else w.combined_total_krw)
+            for w in windows
+            if (w.true_trip_total_krw is not None or w.combined_total_krw is not None)
         ]
-        min_combined = min(combined_vals) if combined_vals else None
+        min_true = min(true_vals) if true_vals else None
         for w in windows:
-            if w.combined_total_krw is not None and min_combined is not None:
-                w.delta_from_cheapest_krw = w.combined_total_krw - min_combined
+            val = w.true_trip_total_krw if w.true_trip_total_krw is not None else w.combined_total_krw
+            if val is not None and min_true is not None:
+                w.delta_from_cheapest_krw = val - min_true
 
         # Note when confirmed_private and unknown bathroom stays are mixed across windows
         bath_statuses_used = {
@@ -668,11 +694,13 @@ class TripPlannerService:
                 "주의: 일부 구간은 전용욕실 미확정(unknown) 숙소가 최저가로 포함되었습니다. 비교 시 stay_bathroom을 확인하세요."
             )
 
-        # Sort by combined total (preferring confirmed_private over unknown when both exist)
+        # Sort by true door-to-door total (Flight + Stay + Airport Transit), preferring confirmed_private
         windows.sort(
             key=lambda w: (
                 0 if (not include_stays or w.stay_bathroom_status == "confirmed_private") else 1,
-                w.combined_total_krw if w.combined_total_krw is not None else 10**12,
+                w.true_trip_total_krw
+                if w.true_trip_total_krw is not None
+                else (w.combined_total_krw if w.combined_total_krw is not None else 10**12),
                 w.flight_price_krw if w.flight_price_krw is not None else 10**12,
                 w.calendar_surge_score,
                 w.checkin,
