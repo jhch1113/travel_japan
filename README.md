@@ -120,7 +120,8 @@ uv run pytest -q
 | `build_flight_matrix` | 출발·귀국 편도(`type=2`)를 분리 조회해 지정 시간대만 경량 JSON으로 저장하고 모든 N박 조합과 가격 변동(diff)을 계산 (`O(M+N)` 호출, `dry_run=True` 기본) |
 | `query_flight_matrix` | **[API 0회 · 초저토큰]** 저장된 편도 매트릭스 JSON에서 박수·예산·항공사·제외날짜로 왕복 조합 즉시 조회 |
 | `compare_trip_windows` | 날짜 범위 내 모든 N박 구간의 **[왕복 항공권 + N박 숙소 = 합산 총 여행경비]** 비교·정렬 (`dry_run=True` 기본) |
-| `inspect_airbnb_listings` | (`local_personal`) 에어비앤비 상위 후보 상세 페이지를 Chrome으로 열어 전용욕실·역 도보·호스트·후기·총액 추출 |
+| `inspect_airbnb_listings` | (`local_personal`) 에어비앤비 상위 후보 상세 페이지를 Chrome으로 열어 전용욕실·역 도보·호스트·후기·총액 추출. 정적 정보(14일)·가격(6시간) 분리 JSON 캐시 히트 시 Chrome 생략 + 가격 변동 보고 |
+| `query_cached_airbnb` | **[Chrome·API 0회]** 로컬에 축적된 에어비앤비 메타데이터+가격 스냅샷을 일정·예산·평점·지역·가격하락 조건으로 즉시 조회 |
 | `verify_top_candidates_logged_in` | (`local_personal`) 상위 N개 OTA 후보를 내 로그인 Chrome 세션으로 열어 회원 할인가 재확인 |
 
 ---
@@ -148,6 +149,9 @@ uv run stayfinder deeplinks --city tokyo --checkin 2027-01-04 --nights 6 --adult
 uv run stayfinder auth login --provider airbnb
 uv run stayfinder auth status
 uv run stayfinder inspect-airbnb 974945404048276691 --checkin 2027-01-04 --checkout 2027-01-10
+
+# 6. [Chrome·API 0회] 로컬 에어비앤비 캐시 조회 (전용욕실 확정 + 1박 6만원 이하)
+uv run stayfinder airbnb-cache --nights 5 --max-per-night-krw 60000 --confirmed-private
 ```
 
 ---

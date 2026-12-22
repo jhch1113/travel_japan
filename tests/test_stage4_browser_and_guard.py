@@ -178,7 +178,10 @@ async def test_airbnb_deferred_state_parser_and_approximate_precision(tmp_path: 
     assert len(extracted) == 2
     assert extracted[0]["total_price_jpy"] == 37300
 
-    settings = AppSettings(browser_profile_dir=tmp_path / ".profiles")
+    settings = AppSettings(
+        browser_profile_dir=tmp_path / ".profiles",
+        STAYFINDER_CACHE_DB_PATH=tmp_path / "cache.sqlite",
+    )
     provider = AirbnbBrowserProvider(settings)
     stay = DateStay(checkin=date(2027, 1, 4), checkout=date(2027, 1, 8), nights=4)
 

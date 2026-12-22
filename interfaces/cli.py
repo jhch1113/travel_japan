@@ -682,6 +682,63 @@ def cache_clear_cmd(
     console.print(f"[green]✓ 캐시 항목 {deleted}건을 삭제했습니다.[/]")
 
 
+@app.command("airbnb-cache")
+def airbnb_cache_cmd(
+    checkin: Annotated[Optional[str], typer.Option("--checkin", help="체크인 YYYY-MM-DD")] = None,
+    checkout: Annotated[Optional[str], typer.Option("--checkout", help="체크아웃 YYYY-MM-DD")] = None,
+    nights: Annotated[Optional[int], typer.Option("--nights", "-n", help="박수")] = None,
+    max_per_night_krw: Annotated[Optional[int], typer.Option("--max-per-night-krw", help="1박 상한 KRW")] = None,
+    min_rating: Annotated[Optional[float], typer.Option("--min-rating-5", help="최소 평점(5점 만점)")] = None,
+    area: Annotated[Optional[str], typer.Option("--area", help="지역/역 이름 포함 필터")] = None,
+    confirmed_private: Annotated[bool, typer.Option("--confirmed-private", help="전용욕실 확정만")] = False,
+    only_drops: Annotated[bool, typer.Option("--only-drops", help="직전 대비 가격 하락만")] = False,
+    limit: Annotated[int, typer.Option("--limit", help="출력 건수")] = 20,
+) -> None:
+    """[Chrome·API 0회] 로컬 에어비앤비 메타데이터+가격 JSON 캐시를 조건별로 즉시 조회합니다."""
+    from core.cache.airbnb_cache import AirbnbMetadataStore
+
+    settings = get_settings()
+    store = AirbnbMetadataStore(settings.cache_db_path.parent / "airbnb")
+    rows = store.query_cached_rooms(
+        checkin=checkin,
+        checkout=checkout,
+        nights=nights,
+        max_per_night_krw=max_per_night_krw,
+        min_rating_5=min_rating,
+        area_contains=area,
+        confirmed_private_only=confirmed_private,
+        only_price_drops=only_drops,
+        limit=limit,
+    )
+    info = store.stats()
+    table = Table(
+        title=f"에어비앤비 로컬 캐시 (방 {info['cached_rooms']}개 / 가격 {info['cached_price_snapshots']}건 | Chrome 0회)"
+    )
+    table.add_column("Room ID", style="cyan")
+    table.add_column("제목 / 지역")
+    table.add_column("역 도보")
+    table.add_column("욕실")
+    table.add_column("평점")
+    table.add_column("일정 / 총액 (1박)", justify="right", style="green")
+    for r in rows:
+        price = (
+            f"{r.get('dates', '-')}\n₩{r['total_krw']:,} (₩{r['per_night_krw']:,})"
+            if r.get("total_krw") and r.get("per_night_krw")
+            else "-"
+        )
+        if r.get("price_delta_krw"):
+            price += f"\n{r['price_delta_krw']:+,}"
+        table.add_row(
+            str(r.get("room_id")),
+            escape(f"{str(r.get('title', ''))[:30]}\n{r.get('area') or ''}"),
+            escape(f"{r.get('station') or '-'} {r.get('walk_min') or ''}분" if r.get("walk_min") else (r.get("station") or "-")),
+            str(r.get("bath") or "-"),
+            f"★{r['rating_5']} ({r.get('reviews') or 0})" if r.get("rating_5") else "-",
+            price,
+        )
+    console.print(table)
+
+
 @app.command("inspect-airbnb")
 def inspect_airbnb_cmd(
     room_ids: Annotated[str, typer.Argument(help="쉼표로 구분된 Airbnb room ID 또는 URL (최대 5개)")],
@@ -689,8 +746,9 @@ def inspect_airbnb_cmd(
     checkout: Annotated[str, typer.Option("--checkout", help="체크아웃 날짜 YYYY-MM-DD")] = "2027-01-10",
     adults: Annotated[int, typer.Option("--adults", help="성인 인원")] = 1,
     live_fx: Annotated[bool, typer.Option("--live-fx/--no-live-fx", help="실시간 환율 조회")] = True,
+    force_refresh: Annotated[bool, typer.Option("--force-refresh", help="로컬 JSON 캐시 무시하고 Chrome으로 재점검")] = False,
 ) -> None:
-    """[local_personal] 에어비앤비 상세 페이지를 Chrome으로 열어 전용욕실·역 도보·호스트·후기를 확인합니다."""
+    """[local_personal] 에어비앤비 상세 페이지를 Chrome으로 열어 전용욕실·역 도보·호스트·후기를 확인합니다 (캐시 유효 시 Chrome 생략)."""
     ids = [part.strip() for part in room_ids.split(",") if part.strip()]
     ci = date.fromisoformat(checkin)
     co = date.fromisoformat(checkout)
@@ -703,7 +761,12 @@ def inspect_airbnb_cmd(
             rate, _ = await fetch_live_jpy_to_krw_rate(cache, fallback_rate=rate)
         provider = AirbnbBrowserProvider(settings, allow_interactive_cli_prompt=True)
         return await provider.inspect_listings(
-            ids, checkin=ci, checkout=co, adults=adults, jpy_to_krw_rate=rate
+            ids,
+            checkin=ci,
+            checkout=co,
+            adults=adults,
+            jpy_to_krw_rate=rate,
+            force_refresh=force_refresh,
         )
 
     batch = asyncio.run(_run())

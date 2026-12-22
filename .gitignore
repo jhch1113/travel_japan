@@ -12,7 +12,7 @@ browser_profile/
 
 # Local SQLite caches & databases
 .cache/
-cache/
+/cache/
 *.sqlite
 *.sqlite3
 *.sqlite-shm

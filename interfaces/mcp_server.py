@@ -12,6 +12,7 @@ try:
 except ImportError:  # pragma: no cover
     from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]
 
+from core.cache.airbnb_cache import AirbnbMetadataStore
 from core.cache.price_history import PriceHistoryStore
 from core.cache.sqlite_cache import SQLiteCache
 from core.config import get_settings
@@ -582,8 +583,10 @@ async def inspect_airbnb_listings(
     adults: int = 1,
     use_live_fx: bool = True,
     locale: str = "ko",
+    use_cache: bool = True,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """[local_personal 전용] 에어비앤비 상위 후보(최대 5개) 상세 페이지를 로그인된 Chrome으로 열어 전용욕실 여부, 역 도보 설명, 호스트/슈퍼호스트, 평점·후기 요약, 총액을 정밀 추출합니다."""
+    """[local_personal 전용] 에어비앤비 상위 후보(최대 5개) 상세 페이지를 로그인된 Chrome으로 열어 전용욕실 여부, 역 도보 설명, 호스트/슈퍼호스트, 평점·후기 요약, 총액을 정밀 추출합니다. 정적 정보(14일)·가격(6시간) 분리 JSON 캐시가 유효하면 Chrome 없이 즉시 반환하고 직전 대비 가격 변동을 보고합니다."""
     if not room_ids:
         raise ValueError("room_ids는 최소 1개 이상 지정해야 합니다.")
     try:
@@ -615,6 +618,8 @@ async def inspect_airbnb_listings(
         jpy_to_krw_rate=fx_rate,
         mode=ExecutionMode.LOCAL_PERSONAL,
         locale=locale,
+        use_cache=use_cache,
+        force_refresh=force_refresh,
     )
     return _strip_none(
         {
@@ -623,14 +628,52 @@ async def inspect_airbnb_listings(
             "nights": batch.nights,
             "fx_rate": batch.jpy_to_krw_rate,
             "inspected_count": batch.inspected_count,
+            "cache_hits": batch.cache_hits or None,
+            "price_changes": batch.price_changes or None,
             "paused_challenge": True if batch.paused_challenge else None,
             "notes": batch.notes,
             "listings": [
-                _strip_none(item.model_dump(mode="json", exclude={"inspected_at"}))
+                _strip_none(
+                    item.model_dump(
+                        mode="json",
+                        exclude={"inspected_at", "property_type_summary", "price_text"},
+                    )
+                )
                 for item in batch.listings
             ],
         }
     )
+
+
+@mcp.tool()
+async def query_cached_airbnb(
+    checkin: str | None = None,
+    checkout: str | None = None,
+    nights: int | None = None,
+    max_per_night_krw: int | None = None,
+    max_total_krw: int | None = None,
+    min_rating_5: float | None = None,
+    area_contains: str | None = None,
+    confirmed_private_only: bool = False,
+    only_price_drops: bool = False,
+    limit: int = 15,
+) -> dict[str, Any]:
+    """[Chrome·API 0회 · 초저토큰] 로컬에 축적된 에어비앤비 정적 메타데이터(욕실·역·좌표·후기) + 가격 스냅샷 JSON을 조인해 일정·예산·평점·지역·가격하락 조건으로 즉시 필터링합니다."""
+    settings = get_settings()
+    store = AirbnbMetadataStore(settings.cache_db_path.parent / "airbnb")
+    rows = store.query_cached_rooms(
+        checkin=checkin,
+        checkout=checkout,
+        nights=nights,
+        max_per_night_krw=max_per_night_krw,
+        max_total_krw=max_total_krw,
+        min_rating_5=min_rating_5,
+        area_contains=area_contains,
+        confirmed_private_only=confirmed_private_only,
+        only_price_drops=only_price_drops,
+        limit=max(1, min(limit, 50)),
+    )
+    return {"chrome_launched": False, "count": len(rows), **store.stats(), "rooms": rows}
 
 
 @mcp.tool()

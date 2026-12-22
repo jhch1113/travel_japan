@@ -21,6 +21,11 @@ from core.browser.profile_manager import (
     BrowserProfileManager,
     assert_personal_mode_allowed,
 )
+from core.cache.airbnb_cache import (
+    AirbnbMetadataStore,
+    DEFAULT_PRICE_TTL_HOURS,
+    DEFAULT_STATIC_TTL_HOURS,
+)
 from core.classifiers.room_bath import classify_room_and_bathroom
 from core.config import AppSettings
 from core.models.airbnb_detail import AirbnbDetailInspection, AirbnbInspectionBatch
@@ -51,12 +56,16 @@ class AirbnbBrowserProvider(BaseProvider):
         settings: AppSettings,
         profile_manager: BrowserProfileManager | None = None,
         allow_interactive_cli_prompt: bool = True,
+        metadata_store: AirbnbMetadataStore | None = None,
     ) -> None:
         self.settings = settings
         self.profile_manager = profile_manager or BrowserProfileManager(
             settings.browser_profile_dir
         )
         self.allow_interactive_cli_prompt = allow_interactive_cli_prompt
+        self.metadata_store = metadata_store or AirbnbMetadataStore(
+            settings.cache_db_path.parent / "airbnb"
+        )
 
     async def search(
         self,
@@ -143,6 +152,42 @@ class AirbnbBrowserProvider(BaseProvider):
 
         lat = raw_item.get("lat")
         lon = raw_item.get("lon")
+        area_name = raw_item.get("area_name")
+        station_name: str | None = None
+        station_walk_min: int | None = None
+        bath_status = cls.bathroom_status
+        evidence = list(cls.evidence)
+
+        # Record dynamic search price & auto-enrich from long-term static room metadata cache
+        try:
+            cached_meta, _delta = self.metadata_store.record_search_price(
+                room_id=room_id,
+                checkin=stay.checkin,
+                checkout=stay.checkout,
+                adults=query.room.adults,
+                total_price_jpy=price.total_price_jpy,
+                total_price_krw=price.total_price_krw,
+                per_night_jpy=price.per_night_jpy,
+                per_night_krw=price.per_night_krw,
+            )
+            if cached_meta:
+                if lat is None and cached_meta.get("lat") is not None:
+                    lat = cached_meta["lat"]
+                if lon is None and cached_meta.get("lon") is not None:
+                    lon = cached_meta["lon"]
+                if not area_name and cached_meta.get("location_area"):
+                    area_name = str(cached_meta["location_area"])
+                if cached_meta.get("nearest_station_name"):
+                    station_name = str(cached_meta["nearest_station_name"])
+                if cached_meta.get("nearest_station_walk_min") is not None:
+                    station_walk_min = int(cached_meta["nearest_station_walk_min"])
+                cached_bath = cached_meta.get("bathroom_status")
+                if cached_bath in ("confirmed_private", "shared_excluded"):
+                    bath_status = BathroomStatus(cached_bath)
+                    evidence.append(f"cached_detail:{cached_bath}")
+        except Exception:  # noqa: BLE001
+            pass
+
         raw_rating = raw_item.get("rating")
         rating_10 = (
             round(float(raw_rating) * 2.0, 2)
@@ -167,11 +212,13 @@ class AirbnbBrowserProvider(BaseProvider):
                 room_type_text=subtitle,
                 plan_description=bath_text or "Airbnb 집 전체 + 수수료·청소비 반영 총액",
                 is_private_room=cls.is_private_room,
-                bathroom_status=cls.bathroom_status,
-                classification_evidence=cls.evidence,
-                area_name=raw_item.get("area_name"),
+                bathroom_status=bath_status,
+                classification_evidence=evidence,
+                area_name=area_name,
                 lat=float(lat) if lat is not None else None,
                 lon=float(lon) if lon is not None else None,
+                parsed_station_name=station_name,
+                parsed_station_walk_minutes=station_walk_min,
                 # Airbnb masks pre-booking coordinates within an approximate neighborhood circle
                 location_precision=LocationPrecision.APPROXIMATE,
                 rating=rating_10,
@@ -201,8 +248,16 @@ class AirbnbBrowserProvider(BaseProvider):
         jpy_to_krw_rate: float = 9.35,
         mode: ExecutionMode = ExecutionMode.LOCAL_PERSONAL,
         locale: str = "ko",
+        use_cache: bool = True,
+        force_refresh: bool = False,
+        static_ttl_hours: float = DEFAULT_STATIC_TTL_HOURS,
+        price_ttl_hours: float = DEFAULT_PRICE_TTL_HOURS,
     ) -> AirbnbInspectionBatch:
-        """Open specific Airbnb room detail pages in the user's Chrome profile and extract bathroom/station/host/review facts."""
+        """Open specific Airbnb room detail pages in the user's Chrome profile and extract bathroom/station/host/review facts.
+
+        Uses split local JSON cache (`room_metadata.json` long TTL + `price_snapshots.json` short TTL)
+        so cached rooms return immediately without launching Chrome.
+        """
         assert_personal_mode_allowed(mode)
         nights = max(1, (checkout - checkin).days)
         clean_ids = [
@@ -222,22 +277,52 @@ class AirbnbBrowserProvider(BaseProvider):
             batch.notes.append("검사할 유효한 Airbnb room_id가 없습니다.")
             return batch
 
+        results_by_id: dict[str, AirbnbDetailInspection] = {}
+        pending_ids: list[str] = []
+
+        if use_cache and not force_refresh:
+            for rid in clean_ids:
+                url = build_airbnb_room_url(rid, checkin, checkout, adults, locale=locale)
+                cached_item = self.metadata_store.hydrate_detail(
+                    rid,
+                    url=url,
+                    checkin=checkin,
+                    checkout=checkout,
+                    adults=adults,
+                    static_ttl_hours=static_ttl_hours,
+                    price_ttl_hours=price_ttl_hours,
+                )
+                if cached_item is not None:
+                    results_by_id[rid] = cached_item
+                    batch.cache_hits += 1
+                    batch.inspected_count += 1
+                else:
+                    pending_ids.append(rid)
+        else:
+            pending_ids = list(clean_ids)
+
+        if not pending_ids:
+            batch.listings = [results_by_id[rid] for rid in clean_ids]
+            batch.notes.append(
+                f"로컬 JSON 캐시 히트 {batch.cache_hits}/{len(clean_ids)}건 — Chrome 실행 없이 즉시 반환했습니다."
+            )
+            return batch
+
         if not self.profile_manager.is_profile_initialized("airbnb"):
             batch.notes.append(
                 "Airbnb Chrome 프로필이 초기화되지 않았습니다. `uv run stayfinder auth login --provider airbnb`를 먼저 실행하세요."
             )
-            for rid in clean_ids:
-                batch.listings.append(
-                    AirbnbDetailInspection(
-                        room_id=rid,
-                        url=build_airbnb_room_url(rid, checkin, checkout, adults, locale=locale),
-                        checkin=checkin,
-                        checkout=checkout,
-                        nights=nights,
-                        status="profile_not_initialized",
-                        error_message="airbnb Chrome profile not initialized",
-                    )
+            for rid in pending_ids:
+                results_by_id[rid] = AirbnbDetailInspection(
+                    room_id=rid,
+                    url=build_airbnb_room_url(rid, checkin, checkout, adults, locale=locale),
+                    checkin=checkin,
+                    checkout=checkout,
+                    nights=nights,
+                    status="profile_not_initialized",
+                    error_message="airbnb Chrome profile not initialized",
                 )
+            batch.listings = [results_by_id[rid] for rid in clean_ids if rid in results_by_id]
             return batch
 
         from playwright.async_api import async_playwright
@@ -252,7 +337,7 @@ class AirbnbBrowserProvider(BaseProvider):
             )
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
-                for rid in clean_ids:
+                for rid in pending_ids:
                     url = build_airbnb_room_url(
                         rid, checkin, checkout, adults, locale=locale
                     )
@@ -279,39 +364,52 @@ class AirbnbBrowserProvider(BaseProvider):
                             checkout=checkout,
                             jpy_to_krw_rate=jpy_to_krw_rate,
                         )
-                        batch.listings.append(detail)
+                        if use_cache:
+                            delta_krw = self.metadata_store.save_detail(detail, adults=adults)
+                            if delta_krw is not None and delta_krw != 0:
+                                batch.price_changes.append(
+                                    {
+                                        "room_id": rid,
+                                        "title": detail.title[:40],
+                                        "previous_krw": detail.previous_total_krw,
+                                        "current_krw": detail.total_price_krw,
+                                        "delta_krw": delta_krw,
+                                    }
+                                )
+                        results_by_id[rid] = detail
                         batch.inspected_count += 1
                     except ChallengeDetectedError as exc:
                         batch.paused_challenge = True
                         batch.notes.append(str(exc))
-                        batch.listings.append(
-                            AirbnbDetailInspection(
-                                room_id=rid,
-                                url=url,
-                                checkin=checkin,
-                                checkout=checkout,
-                                nights=nights,
-                                status="paused_challenge",
-                                error_message=str(exc),
-                            )
+                        results_by_id[rid] = AirbnbDetailInspection(
+                            room_id=rid,
+                            url=url,
+                            checkin=checkin,
+                            checkout=checkout,
+                            nights=nights,
+                            status="paused_challenge",
+                            error_message=str(exc),
                         )
                         # Stop immediately on challenge without bypassing
                         break
                     except Exception as exc:  # noqa: BLE001
-                        batch.listings.append(
-                            AirbnbDetailInspection(
-                                room_id=rid,
-                                url=url,
-                                checkin=checkin,
-                                checkout=checkout,
-                                nights=nights,
-                                status="error",
-                                error_message=str(exc),
-                            )
+                        results_by_id[rid] = AirbnbDetailInspection(
+                            room_id=rid,
+                            url=url,
+                            checkin=checkin,
+                            checkout=checkout,
+                            nights=nights,
+                            status="error",
+                            error_message=str(exc),
                         )
             finally:
                 await context.close()
 
+        batch.listings = [results_by_id[rid] for rid in clean_ids if rid in results_by_id]
+        if batch.cache_hits:
+            batch.notes.append(
+                f"로컬 캐시 히트 {batch.cache_hits}건 / Chrome 신규 점검 {len(pending_ids)}건"
+            )
         return batch
 
 
@@ -778,24 +876,41 @@ def extract_airbnb_detail_from_html(
         bath_status = BathroomStatus.UNKNOWN
         bath_summary = bath_count_m.group(1) if bath_count_m else "욕실 전용 여부 문구 미확인"
 
-    # 4. Station walk & location
+    # 4. Station walk & location (prioritize title & main content before similar-listings carousels)
+    main_text = plain_text
+    for cutoff_marker in (
+        "비슷한 숙소",
+        "근처의 다른 숙소",
+        "호스트의 다른 숙소",
+        "님의 다른 숙소",
+        "Similar listings",
+        "More places to stay",
+        "Explore other options",
+        "에어비앤비 지원",
+    ):
+        idx = main_text.find(cutoff_marker)
+        if idx > 100:
+            main_text = main_text[:idx]
+
     station_snippets: list[str] = []
     nearest_station_name: str | None = None
     nearest_walk_min: int | None = None
 
-    for pat, st_idx, min_idx in _STATION_WALK_PATTERNS:
-        for m in pat.finditer(plain_text):
-            st_name = m.group(st_idx).strip()
-            mins = int(m.group(min_idx))
-            if 1 <= mins <= 45:
-                snippet = m.group(0).strip()
-                if snippet not in station_snippets:
-                    station_snippets.append(snippet)
-                if nearest_walk_min is None or mins < nearest_walk_min:
-                    nearest_walk_min = mins
-                    nearest_station_name = st_name
-            if len(station_snippets) >= 4:
-                break
+    # Scan the listing's own title + main content only (carousels/other listings cut off above)
+    for scan_scope in (title, main_text):
+        for pat, st_idx, min_idx in _STATION_WALK_PATTERNS:
+            for m in pat.finditer(scan_scope):
+                st_name = m.group(st_idx).strip()
+                mins = int(m.group(min_idx))
+                if 1 <= mins <= 45:
+                    snippet = m.group(0).strip()
+                    if snippet not in station_snippets:
+                        station_snippets.append(snippet)
+                    if nearest_walk_min is None or mins < nearest_walk_min:
+                        nearest_walk_min = mins
+                        nearest_station_name = st_name
+                if len(station_snippets) >= 6:
+                    break
 
     if nearest_walk_min is None:
         for ln in lines:
@@ -839,15 +954,33 @@ def extract_airbnb_detail_from_html(
     rating_5: float | None = None
     review_count: int | None = None
     for ln in lines:
-        rm = _KO_RATING_RE.search(ln) or _RATING_RE.search(ln)
-        if rm:
-            gd = rm.groupdict()
-            r_raw = gd.get("r") or gd.get("rating")
+        ko_rm = _KO_RATING_RE.search(ln)
+        if ko_rm:
+            gd = ko_rm.groupdict()
+            r_raw = gd.get("r")
             if r_raw:
                 val = float(r_raw)
                 if 1.0 <= val <= 5.0:
                     rating_5 = val
-                    c_raw = gd.get("c") or gd.get("c2") or gd.get("count")
+                    c_raw = gd.get("c") or gd.get("c2")
+                    if c_raw:
+                        review_count = int(c_raw.replace(",", ""))
+                    break
+        # Avoid mistaking "욕실 1.5개" / "1.5 baths" / "침대 1.5" for a star rating
+        low_ln = ln.lower()
+        has_rating_cue = any(k in low_ln for k in ("평점", "★", "별점", "후기", "review", "rating"))
+        has_room_spec = any(k in low_ln for k in ("욕실", "bath", "침실", "침대", "bed"))
+        if has_room_spec and not has_rating_cue:
+            continue
+        rm = _RATING_RE.search(ln)
+        if rm:
+            gd = rm.groupdict()
+            r_raw = gd.get("rating")
+            if r_raw:
+                val = float(r_raw)
+                if (2.5 <= val <= 5.0) or (has_rating_cue and 1.0 <= val <= 5.0):
+                    rating_5 = val
+                    c_raw = gd.get("count")
                     if c_raw:
                         review_count = int(c_raw.replace(",", ""))
                     break

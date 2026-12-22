@@ -20,6 +20,7 @@ class AirbnbDetailInspection(BaseModel):
         default="ok",
         description="ok | paused_challenge | error | profile_not_initialized",
     )
+    from_cache: bool = False
     error_message: str | None = None
 
     title: str = ""
@@ -51,6 +52,8 @@ class AirbnbDetailInspection(BaseModel):
     per_night_jpy: int | None = None
     per_night_krw: int | None = None
     price_text: str | None = None
+    previous_total_krw: int | None = None
+    price_delta_krw: int | None = None
 
     inspected_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -64,6 +67,8 @@ class AirbnbInspectionBatch(BaseModel):
     adults: int
     jpy_to_krw_rate: float
     inspected_count: int = 0
+    cache_hits: int = 0
     paused_challenge: bool = False
+    price_changes: list[dict[str, object]] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     listings: list[AirbnbDetailInspection] = Field(default_factory=list)
