@@ -314,7 +314,7 @@ class AirbnbBrowserProvider(BaseProvider):
         checkin: date,
         checkout: date,
         adults: int = 1,
-        jpy_to_krw_rate: float = 9.35,
+        jpy_to_krw_rate: float = 8.31,
         mode: ExecutionMode = ExecutionMode.LOCAL_PERSONAL,
         locale: str = "ko",
         use_cache: bool = True,
@@ -490,7 +490,7 @@ class AirbnbBrowserProvider(BaseProvider):
 def extract_airbnb_listings_from_html(
     html: str,
     *,
-    jpy_to_krw_rate: float = 9.35,
+    jpy_to_krw_rate: float = 8.31,
     nights: int = 4,
     max_per_night_jpy: int | None = None,
     reference_year: int | None = None,
@@ -897,7 +897,7 @@ def extract_airbnb_detail_from_html(
     url: str,
     checkin: date,
     checkout: date,
-    jpy_to_krw_rate: float = 9.35,
+    jpy_to_krw_rate: float = 8.31,
 ) -> AirbnbDetailInspection:
     """Pure HTML/JSON parser for an Airbnb listing detail page (unit-testable without Chrome)."""
     nights = max(1, (checkout - checkin).days)

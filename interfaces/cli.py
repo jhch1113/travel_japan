@@ -396,7 +396,7 @@ def search_cmd(
         Optional[ExecutionMode], typer.Option("--mode", help="public_api 또는 local_personal")
     ] = None,
     jpy_rate: Annotated[
-        Optional[float], typer.Option("--jpy-rate", help="1 JPY당 원화 환율 (기본 9.35)")
+        Optional[float], typer.Option("--jpy-rate", help="1 JPY당 원화 환율 (기본 8.31)")
     ] = None,
     live_fx: Annotated[
         bool, typer.Option("--live-fx/--no-live-fx", help="무료 환율 API(24시간 캐시) 자동 조회")

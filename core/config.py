@@ -27,7 +27,7 @@ class AppSettings(BaseSettings):
 
     # Pricing & currency
     jpy_to_krw_rate: float = Field(
-        default=9.35, gt=0, alias="STAYFINDER_JPY_TO_KRW_RATE"
+        default=8.31, gt=0, alias="STAYFINDER_JPY_TO_KRW_RATE"
     )
 
     # Local SQLite caches

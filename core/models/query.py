@@ -222,7 +222,7 @@ class SearchQuery(BaseModel):
     room: RoomFilter = Field(default_factory=RoomFilter)
     sort_by: SortBy = SortBy.TOTAL_PRICE_ASC
     mode: ExecutionMode = ExecutionMode.PUBLIC_API
-    jpy_to_krw_rate: float = Field(default=9.35, gt=0)
+    jpy_to_krw_rate: float = Field(default=8.31, gt=0)
     use_live_fx: bool = Field(
         default=False,
         description="무료 환율 API(24시간 SQLite 캐시)로 최신 JPY->KRW 환율 자동 적용 여부",

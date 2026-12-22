@@ -94,7 +94,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill in only what you need.
 | `RAKUTEN_APP_ID` | No | *(empty)* | Official Rakuten Travel API App ID (auto-skipped if unset) |
 | `RAKUTEN_ACCESS_KEY` | No | *(empty)* | Newer Rakuten Developers OpenAPI access key |
 | `RAKUTEN_AFFILIATE_ID` | No | *(empty)* | Rakuten affiliate ID |
-| `STAYFINDER_JPY_TO_KRW_RATE` | No | `9.35` | Fallback FX rate (1 JPY → KRW) |
+| `STAYFINDER_JPY_TO_KRW_RATE` | No | `8.31` | Offline/`--mock` fallback FX rate (1 JPY → KRW; live queries auto-fetch real-time rate) |
 | `STAYFINDER_CACHE_DB_PATH` | No | `.cache/stayfinder_cache.sqlite` | SQLite cache database path |
 | `STAYFINDER_CACHE_TTL_SECONDS` | No | `21600` | Search/stay cache TTL in seconds (default 6h) |
 | `STAYFINDER_OVERPASS_TTL_SECONDS` | No | `2592000` | Overpass spatial cache TTL in seconds (default 30d) |

@@ -31,7 +31,7 @@ def _extract_krw_rate(payload: Any) -> float | None:
 async def fetch_live_jpy_to_krw_rate(
     cache: SQLiteCache,
     *,
-    fallback_rate: float = 9.35,
+    fallback_rate: float = 8.31,
     force_refresh: bool = False,
     http_client: httpx.AsyncClient | None = None,
 ) -> tuple[float, str]:

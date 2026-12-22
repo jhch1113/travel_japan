@@ -138,7 +138,7 @@ def extract_ota_logged_in_total_jpy(
     *,
     nights: int,
     reference_public_total_jpy: int,
-    jpy_to_krw_rate: float = 9.35,
+    jpy_to_krw_rate: float = 8.31,
 ) -> int | None:
     """Extract logged-in total price (normalized to JPY) from OTA detail HTML with sanity bounds."""
     patterns = _OTA_PRICE_PATTERNS.get(provider_key, [])

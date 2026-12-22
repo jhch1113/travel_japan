@@ -94,7 +94,7 @@ uv run pytest -q
 | `RAKUTEN_APP_ID` | 선택 | *(비어 있음)* | 라쿠텐 트래블 공식 API 앱 ID (미설정 시 자동 스킵) |
 | `RAKUTEN_ACCESS_KEY` | 선택 | *(비어 있음)* | 라쿠텐 신규 오픈API 액세스 키 |
 | `RAKUTEN_AFFILIATE_ID` | 선택 | *(비어 있음)* | 라쿠텐 제휴 ID |
-| `STAYFINDER_JPY_TO_KRW_RATE` | 선택 | `9.35` | 환율 폴백 값 (1 JPY → KRW) |
+| `STAYFINDER_JPY_TO_KRW_RATE` | 선택 | `8.31` | 오프라인/`--mock` 폴백 환율 (1 JPY → KRW; 실조회는 실시간 환율 자동 사용) |
 | `STAYFINDER_CACHE_DB_PATH` | 선택 | `.cache/stayfinder_cache.sqlite` | SQLite 캐시 DB 경로 |
 | `STAYFINDER_CACHE_TTL_SECONDS` | 선택 | `21600` | 숙소/검색 캐시 TTL (초, 기본 6시간) |
 | `STAYFINDER_OVERPASS_TTL_SECONDS` | 선택 | `2592000` | Overpass 공간 캐시 TTL (초, 기본 30일) |
