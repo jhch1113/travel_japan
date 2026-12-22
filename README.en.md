@@ -4,7 +4,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
-[![MCP: 12 Tools](https://img.shields.io/badge/MCP-12%20tools%20(stdio)-purple.svg)](interfaces/mcp_server.py)
+[![MCP: 13 Tools](https://img.shields.io/badge/MCP-13%20tools%20(stdio)-purple.svg)](interfaces/mcp_server.py)
 [![uv](https://img.shields.io/badge/package%20manager-uv-DE5FE9.svg)](https://docs.astral.sh/uv/)
 
 A local MCP server and CLI tool for searching and comparing **Japan accommodations (hotels, business hotels, apartments, Airbnb) and round-trip flights (Google Flights)** together.  
@@ -17,7 +17,7 @@ It officially supports both **Claude Code** and **Antigravity (AGY)** via standa
 - [Quick Start](#quick-start)
 - [Environment Variables](#environment-variables)
 - [AI Agent Integration (Claude Code & Antigravity)](#ai-agent-integration-claude-code--antigravity)
-- [MCP Tools (12 Total)](#mcp-tools-12-total)
+- [MCP Tools (13 Total)](#mcp-tools-13-total)
 - [CLI Usage](#cli-usage)
 - [Project Structure](#project-structure)
 - [Security & Compliance](#security--compliance)
@@ -29,13 +29,14 @@ It officially supports both **Claude Code** and **Antigravity (AGY)** via standa
 
 ### 1. Combined Stay + Flight Search & Window Optimization
 - **Broad stay discovery**: Combines `SerpApi Google Hotels` (Booking.com, Agoda, Hotels.com) with the optional official `Rakuten Travel API` (when `RAKUTEN_APP_ID` is set). Uses `detail_top_n` to break down per-OTA pricing via `property_token`.
-- **Combined trip window comparison (`compare_trip_windows`)**: Ranks every N-night sliding window in a date range by **[round-trip flight + N-night stay = total trip cost]**.
-- **One-way split flight matrix (`O(M+N)`)**: Queries outbound and return legs (`type=2`) separately, stores only requested time windows in lightweight JSON, and computes all N-night combinations and price diffs with zero extra API calls.
-- **Zero-API deeplinks**: Instantly builds filtered deeplinks for 4 flight platforms (Google Flights, Naver Flight, Skyscanner, Trip.com) and 5 stay platforms (Booking.com, Agoda, Hotels.com, Airbnb, Rakuten).
+- **Combined trip window comparison (`compare_trip_windows`)**: Ranks every N-night sliding window in a date range by **[round-trip flight + N-night stay + airport round-trip transit = `true_total_krw`]**.
+- **Hybrid ticketing comparison (`O(M+N)`)**: Uses a split one-way matrix (`type=2`) as the base and optionally merges `Google Flights` round-trip (`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) and `Naver Flight` (`include_naver`, unconditional vs. card-discount split) fares into one unified ranking.
+- **Zero-API airport transit & checked-baggage normalization**: Adds round-trip transit fares/times (`express`/`budget`, open-jaw support, coordinate-based hub matching) across 7 major Japan airports (`NRT`/`HND`/`KIX`/`FUK`/`CTS`/`OKA`/`NGO`) plus 0kg vs. 15kg checked-baggage add-on estimates to compute `effective_total_krw`.
+- **Zero-API deeplinks**: Instantly builds filtered deeplinks for flight platforms (Google Flights, Naver Flight, Skyscanner, Trip.com, plus ZIPAIR direct for Tokyo `NRT`) and 5 stay platforms (Booking.com, Agoda, Hotels.com, Airbnb, Rakuten).
 
 ### 2. Token & Quota Saving Cache Layers
-- **SQLite response cache (6h TTL)**: Deduplicates requests by SHA-256 parameter hash and estimates quota usage via `--dry-run` (paid MCP tools default to `dry_run=True`).
-- **Automatic flight matrix reuse**: `compare_trip_windows` automatically reuses saved one-way flight matrix snapshots when available.
+- **SQLite response cache (6h stays / 1h flights TTL)**: Deduplicates requests by SHA-256 parameter hash and estimates quota usage via `--dry-run` (paid MCP tools default to `dry_run=True`).
+- **Flight freshness detection & matrix reuse**: `query_flight_matrix` reports `freshness.is_stale` (older than 1h), and `compare_trip_windows` only auto-reuses fresh matrix snapshots (including round-trip/Naver fares).
 - **Airbnb split static/price JSON cache**: Stores static listing metadata (bathroom status, station walk, host, review summary) for **14 days** and price snapshots for **6 hours**, avoiding repeated Chrome launches and token bloat.
 - **Price history & FX cache**: Includes SQLite price-drop tracking (`history`), Japan holiday peak scoring, and cached live FX rates (24h TTL).
 
@@ -97,6 +98,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill in only what you need.
 | `STAYFINDER_JPY_TO_KRW_RATE` | No | `8.31` | Offline/`--mock` fallback FX rate (1 JPY → KRW; live queries auto-fetch real-time rate) |
 | `STAYFINDER_CACHE_DB_PATH` | No | `.cache/stayfinder_cache.sqlite` | SQLite cache database path |
 | `STAYFINDER_CACHE_TTL_SECONDS` | No | `21600` | Search/stay cache TTL in seconds (default 6h) |
+| `STAYFINDER_FLIGHT_CACHE_TTL_SECONDS` | No | `3600` | Flight cache TTL in seconds (default 1h) |
 | `STAYFINDER_OVERPASS_TTL_SECONDS` | No | `2592000` | Overpass spatial cache TTL in seconds (default 30d) |
 | `STAYFINDER_BROWSER_PROFILE_DIR` | No | `.browser_profile` | Dedicated Chrome profile directory for `local_personal` |
 
@@ -108,7 +110,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill in only what you need.
 The repo root already includes [`.mcp.json`](.mcp.json), [`CLAUDE.md`](CLAUDE.md), and [`.claude/skills/japan-stay-planner/SKILL.md`](.claude/skills/japan-stay-planner/SKILL.md).
 
 1. Complete the Quick Start steps (`uv sync --extra dev`, `.env`).
-2. Run `claude` in the project directory and approve the `japan-stayfinder` server from `.mcp.json` to enable all **12 MCP tools** and the skill.
+2. Run `claude` in the project directory and approve the `japan-stayfinder` server from `.mcp.json` to enable all **13 MCP tools** and the skill.
 3. To register globally:
    ```bash
    claude mcp add --transport stdio japan-stayfinder -- uv run --directory /path/to/repo stayfinder-mcp
@@ -135,7 +137,7 @@ Add the server to your global MCP config (`~/.gemini/config/mcp_config.json`) an
 
 ---
 
-## MCP Tools (12 Total)
+## MCP Tools (13 Total)
 
 | Tool | Cost / Mode | Description |
 |---|---|---|
@@ -145,9 +147,9 @@ Add the server to your global MCP config (`~/.gemini/config/mcp_config.json`) an
 | `get_price_history` | 0 calls (local) | Query SQLite price history and price drops vs. previous snapshots |
 | `search_flights` | SerpApi (`dry_run=True` default) | Round-trip `Google Flights` lowest prices + 4 flight deeplinks (supports `outbound_times`/`return_times`) |
 | `build_flight_matrix` | SerpApi (`dry_run=True` default) | Hybrid matrix combining split one-way legs (`type=2`) with optional Google round-trip (`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) & Naver (`include_naver`) verification |
-| `query_flight_matrix` | 0 calls (local) | Filter saved matrix JSON across ticketing types (`oneway_split_*`, `google_roundtrip`, `naver_roundtrip`), payment condition (unconditional vs card discount), nights, and budget |
-| `search_naver_flights` | 0 SerpApi / `local_personal` | Search `flight.naver.com` round-trip fares locally (unconditional vs card-discount split, 6h SQLite cache) |
-| `compare_trip_windows` | SerpApi (`dry_run=True` default) | Compare **[round-trip flight + N-night stay = total cost]** across windows (auto-reuses saved flight matrix) |
+| `query_flight_matrix` | 0 calls (local) | Filter saved matrix JSON across ticketing types (`oneway_split_*`, `google_roundtrip`, `naver_roundtrip`), payment condition, airport transit, baggage, and `freshness` |
+| `search_naver_flights` | 0 SerpApi / `local_personal` | Search `flight.naver.com` round-trip fares locally (unconditional vs. card-discount split, 1h SQLite cache, `windows` multi-window batch support) |
+| `compare_trip_windows` | SerpApi (`dry_run=True` default) | Compare **[round-trip flight + N-night stay + airport transit = `true_total_krw`]** across windows (reuses fresh flight matrices) |
 | `inspect_airbnb_listings` | Chrome / `local_personal` | Open Airbnb listing pages in Chrome for bath status, walk time, host, reviews, and totals (14d static / 6h price cache) |
 | `query_cached_airbnb` | 0 calls (local) | Query locally cached Airbnb metadata + price snapshots by dates, budget, rating, area, or price drops |
 | `search_rakuten_global` | 0 SerpApi / `local_personal` | Search `travel.rakuten.com/kor/ko-kr/` for KRW totals, private bath, station walk, and ratings (MCP args: `exclude_suburbs`, `area_include`, `verbose`) |
@@ -167,9 +169,12 @@ uv run stayfinder trip --city tokyo --origin ICN --start-date 2027-01-04 --end-d
 # 3. Search round-trip flights + 4 platform deeplinks with time-window filters
 uv run stayfinder flights --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 -n 5 --outbound-times 5,11 --return-times 12,23 --dry-run
 
-# 4. Build a one-way split flight matrix (O(M+N)) and query combinations offline
-uv run stayfinder flight-matrix --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 --min-nights 5 --outbound-times 5,11 --return-times 12,23 --dry-run
+# 4. Build a hybrid flight matrix (O(M+N)) with transit & baggage normalization
+uv run stayfinder flight-matrix --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 --min-nights 5 --outbound-times 5,11 --return-times 12,23 --verify-roundtrip-top-k 3 --include-naver --target-area shinjuku --checked-baggage --dry-run
 uv run stayfinder flight-query --min-nights 6 --max-total-krw 450000
+
+# 4-1. [local_personal · 0 SerpApi] Search Naver Flight round-trip fares directly
+uv run stayfinder naver-flights --city tokyo --origin ICN,GMP --outbound-date 2027-01-03 --return-date 2027-01-09 --outbound-times 5,11 --return-times 12,23
 
 # 5. Generate filtered deeplinks for 5 stay platforms (zero API calls)
 uv run stayfinder deeplinks --city tokyo --checkin 2027-01-04 --nights 6 --adults 1
@@ -202,8 +207,9 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 ├── core/                                # Interface-free domain & provider layer
 │   ├── cache/                           # sqlite_cache.py, airbnb_cache.py (14d static / 6h price)
 │   ├── models/                          # query, offer, result, airbnb_detail, flight (Pydantic v2)
+│   ├── pricing/                         # currency.py, fx_rate.py, tax_estimator.py, airport_transit.py, baggage.py
 │   ├── providers/                       # serpapi_hotels, serpapi_flights, rakuten, rakuten_global_browser,
-│   │                                    # airbnb_browser, ota_verifier, deeplinks
+│   │                                    # naver_flights_browser, airbnb_browser, ota_verifier, deeplinks
 │   ├── services/                        # search_service.py, trip_service.py, flight_matrix_service.py
 │   └── ...                              # calendar, classifiers, enrichers, pricing, browser, pipeline
 ├── interfaces/
@@ -221,6 +227,7 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 - **Isolated browser profiles**: `./.browser_profile/<provider>` is created locally with owner-only permissions (`0700`) and is never committed.
 - **No CAPTCHA / challenge bypass**: If a CAPTCHA, Turnstile, or identity check appears, execution pauses immediately instead of attempting to bypass it.
 - **Mode isolation**: `public_api` mode (default) never touches local browser profiles, and the multi-user web adapter ([interfaces/web_api_stub.py](interfaces/web_api_stub.py)) enforces `public_api`.
+- **Non-affiliation & disclaimer**: This is an unofficial personal tool and is not affiliated with or endorsed by Google, Naver, Airbnb, Rakuten, Booking.com, Agoda, Hotels.com, Skyscanner, Trip.com, or ZIPAIR. Users who enable `local_personal` browser mode are solely responsible for complying with each platform's Terms of Service; bulk scraping, data redistribution, and commercial use are prohibited.
 
 ---
 

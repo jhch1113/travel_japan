@@ -4,7 +4,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
-[![MCP: 12 Tools](https://img.shields.io/badge/MCP-12%20tools%20(stdio)-purple.svg)](interfaces/mcp_server.py)
+[![MCP: 13 Tools](https://img.shields.io/badge/MCP-13%20tools%20(stdio)-purple.svg)](interfaces/mcp_server.py)
 [![uv](https://img.shields.io/badge/package%20manager-uv-DE5FE9.svg)](https://docs.astral.sh/uv/)
 
 일본 여행 **숙소(호텔·비즈니스호텔·맨션·에어비앤비) + 왕복 항공권(Google Flights)** 통합 최저가 검색·비교 로컬 MCP 서버 및 CLI 도구입니다.  
@@ -29,13 +29,14 @@
 
 ### 1. 숙소 + 항공권 통합 탐색 & 날짜 조합 최적화
 - **광역 숙소 탐색**: `SerpApi Google Hotels`(부킹닷컴·아고다·호텔스닷컴) + 선택적 `라쿠텐 트래블 공식 API`(`RAKUTEN_APP_ID` 설정 시)를 병행해 실질 최저가를 수집합니다. `detail_top_n`으로 `property_token` 기반 OTA별 가격을 분해합니다.
-- **항공권 + 숙소 합산 비교 (`compare_trip_windows`)**: 날짜 범위 내 모든 N박 슬라이딩 구간의 **[왕복 항공권 + N박 숙소 = 총 여행경비]**를 한 표에 비교·정렬합니다.
-- **편도 분리 항공권 매트릭스 (`O(M+N)`)**: 출발편·귀국편(`type=2`)을 따로 조회해 지정 시간대만 경량 JSON으로 저장하고, API 추가 호출 없이 모든 N박 조합과 가격 변동(diff)을 즉시 계산합니다.
-- **무료 딥링크 생성**: API 호출 0회로 4대 항공권 플랫폼(Google Flights·네이버 항공권·스카이스캐너·트립닷컴)과 5대 숙소 플랫폼(부킹닷컴·아고다·호텔스닷컴·에어비앤비·라쿠텐) 필터 딥링크를 즉시 생성합니다.
+- **항공권 + 숙소 합산 비교 (`compare_trip_windows`)**: 날짜 범위 내 모든 N박 슬라이딩 구간의 **[왕복 항공권 + N박 숙소 + 공항 왕복 교통비 = 실결제 총액(`true_total_krw`)]**을 한 표에 비교·정렬합니다.
+- **하이브리드 발권유형 비교 (`O(M+N)`)**: 출발편·귀국편 편도 분리(`type=2`) 매트릭스를 기준으로, 선택적 `Google Flights` 왕복(`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) 및 `네이버 항공권`(`include_naver`, 일반 vs 카드할인 분리) 결과를 통합 정렬합니다.
+- **공항↔숙소 교통비·위탁수하물 정규화 (`API 0회`)**: `NRT`/`HND` 등 일본 7개 주요 공항 × 도심 권역별 왕복 교통비(`express`/`budget`, 오픈조 지원, 좌표 기반 허브 자동 매칭)와 위탁수하물 0kg/15kg 추가 비용을 반영해 `effective_total_krw`로 역전 여부를 판별합니다.
+- **무료 딥링크 생성**: API 호출 0회로 항공권 플랫폼(Google Flights·네이버 항공권·스카이스캐너·트립닷컴 + 도쿄 `NRT` 검색 시 ZIPAIR 공홈)과 5대 숙소 플랫폼(부킹닷컴·아고다·호텔스닷컴·에어비앤비·라쿠텐) 필터 딥링크를 즉시 생성합니다.
 
 ### 2. 토큰·쿼터 절감 캐시 계층
-- **SQLite 응답 캐시 (6시간 TTL)**: 요청 파라미터 SHA-256 해시 기반으로 중복 API 호출을 차단하고, `--dry-run` 예상 쿼터 계산기로 무료 쿼터를 보호합니다. (유료 조회 MCP 도구는 `dry_run=True` 기본값)
-- **항공 매트릭스 JSON 재사용**: `compare_trip_windows`는 저장된 편도 매트릭스 스냅샷이 있으면 자동으로 재사용합니다.
+- **SQLite 응답 캐시 (숙소 6시간 · 항공권 1시간 TTL 분리)**: 요청 파라미터 SHA-256 해시 기반으로 중복 API 호출을 차단하고, `--dry-run` 예상 쿼터 계산기로 무료 쿼터를 보호합니다. (유료 조회 MCP 도구는 `dry_run=True` 기본값)
+- **항공 신선도 감지 & 매트릭스 자동 재사용**: `query_flight_matrix`는 `freshness.is_stale`(1시간 초과 여부)을 반환하며, `compare_trip_windows`는 유효 기간 내 저장된 매트릭스(편도·왕복·네이버 통합)만 자동 재사용합니다.
 - **에어비앤비 정적·가격 분리 캐시**: 방 메타데이터(전용욕실·역 도보·호스트·후기)는 **14일**, 가격 스냅샷은 **6시간** TTL로 분리 저장해 재조회 시 Chrome 실행과 토큰을 절감합니다.
 - **가격 히스토리 & 환율 캐시**: SQLite 누적 가격 하락 추적(`history`), 일본 공휴일 기반 성수기 점수 산출, 무료 실시간 환율(24시간 캐시)을 내장했습니다.
 
@@ -97,6 +98,7 @@ uv run pytest -q
 | `STAYFINDER_JPY_TO_KRW_RATE` | 선택 | `8.31` | 오프라인/`--mock` 폴백 환율 (1 JPY → KRW; 실조회는 실시간 환율 자동 사용) |
 | `STAYFINDER_CACHE_DB_PATH` | 선택 | `.cache/stayfinder_cache.sqlite` | SQLite 캐시 DB 경로 |
 | `STAYFINDER_CACHE_TTL_SECONDS` | 선택 | `21600` | 숙소/검색 캐시 TTL (초, 기본 6시간) |
+| `STAYFINDER_FLIGHT_CACHE_TTL_SECONDS` | 선택 | `3600` | 항공권 캐시 TTL (초, 기본 1시간) |
 | `STAYFINDER_OVERPASS_TTL_SECONDS` | 선택 | `2592000` | Overpass 공간 캐시 TTL (초, 기본 30일) |
 | `STAYFINDER_BROWSER_PROFILE_DIR` | 선택 | `.browser_profile` | `local_personal` 전용 Chrome 프로필 디렉터리 |
 
@@ -108,7 +110,7 @@ uv run pytest -q
 저장소 루트에 [`.mcp.json`](.mcp.json), [`CLAUDE.md`](CLAUDE.md), [`.claude/skills/japan-stay-planner/SKILL.md`](.claude/skills/japan-stay-planner/SKILL.md)가 포함되어 있습니다.
 
 1. 위 빠른 시작(`uv sync --extra dev`, `.env` 설정)을 완료합니다.
-2. 프로젝트 루트에서 `claude`를 실행하고 `.mcp.json`의 `japan-stayfinder` 서버 사용을 승인하면 **12개 MCP 도구**와 스킬이 즉시 활성화됩니다.
+2. 프로젝트 루트에서 `claude`를 실행하고 `.mcp.json`의 `japan-stayfinder` 서버 사용을 승인하면 **13개 MCP 도구**와 스킬이 즉시 활성화됩니다.
 3. 전역으로 등록하려면 아래 명령을 실행하세요:
    ```bash
    claude mcp add --transport stdio japan-stayfinder -- uv run --directory /path/to/repo stayfinder-mcp
@@ -145,9 +147,9 @@ uv run pytest -q
 | `get_price_history` | 0회 (로컬) | SQLite 누적 가격 히스토리 및 직전 조회 대비 가격 하락 내역 조회 |
 | `search_flights` | SerpApi (`dry_run=True` 기본) | `Google Flights` 날짜 구간별 왕복 최저가 + 4대 항공권 딥링크 (`outbound_times`/`return_times` 지원) |
 | `build_flight_matrix` | SerpApi (`dry_run=True` 기본) | 출발·귀국 편도(`type=2`) + 선택적 왕복(`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`)·네이버(`include_naver`) 하이브리드 매트릭스 저장 및 가격 변동(diff) 계산 |
-| `query_flight_matrix` | 0회 (로컬) | 저장된 매트릭스 JSON에서 발권유형(`oneway_split_*` / `google_roundtrip` / `naver_roundtrip`)·결제조건(일반/카드할인 분리)·박수·예산으로 통합 최저가 즉시 조회 |
-| `search_naver_flights` | SerpApi 0회 / `local_personal` | 네이버 항공권(`flight.naver.com`) 왕복 최저가(일반 vs 카드할인 분리, 6시간 SQLite 캐시) 로컬 조회 |
-| `compare_trip_windows` | SerpApi (`dry_run=True` 기본) | 모든 N박 구간의 **[왕복 항공권 + N박 숙소 = 총 여행경비]** 비교·정렬 (저장된 매트릭스 자동 재사용) |
+| `query_flight_matrix` | 0회 (로컬) | 저장된 매트릭스 JSON에서 발권유형(`oneway_split_*` / `google_roundtrip` / `naver_roundtrip`)·결제조건(일반/카드할인 분리)·공항교통비·수하물·신선도(`freshness`) 기준으로 통합 최저가 즉시 조회 |
+| `search_naver_flights` | SerpApi 0회 / `local_personal` | 네이버 항공권(`flight.naver.com`) 왕복 최저가(일반 vs 카드할인 분리, 1시간 SQLite 캐시, `windows` 다중 구간 배치 지원) 로컬 조회 |
+| `compare_trip_windows` | SerpApi (`dry_run=True` 기본) | 모든 N박 구간의 **[왕복 항공권 + N박 숙소 + 공항 교통비 = `true_total_krw`]** 비교·정렬 (유효 기간 내 매트릭스 자동 재사용) |
 | `inspect_airbnb_listings` | Chrome / `local_personal` | 에어비앤비 상세 페이지에서 전용욕실·역 도보·호스트·후기·총액 추출 (정적 14일·가격 6시간 캐시) |
 | `query_cached_airbnb` | 0회 (로컬) | 로컬 에어비앤비 캐시에서 일정·예산·평점·지역·가격하락 조건으로 즉시 조회 |
 | `search_rakuten_global` | SerpApi 0회 / `local_personal` | 글로벌 라쿠텐 트래블(`travel.rakuten.com/kor/ko-kr/`) KRW 총액·전용욕실·역 도보·평점 수집 (MCP 옵션: `exclude_suburbs`, `area_include`, `verbose`) |
@@ -167,9 +169,12 @@ uv run stayfinder trip --city tokyo --origin ICN --start-date 2027-01-04 --end-d
 # 3. 날짜 구간별 왕복 항공권 최저가 + 4대 항공권 딥링크 (시간대 필터 지원)
 uv run stayfinder flights --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 -n 5 --outbound-times 5,11 --return-times 12,23 --dry-run
 
-# 4. 편도 분리 항공권 매트릭스 저장(O(M+N)) & API 0회 조합 조회
-uv run stayfinder flight-matrix --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 --min-nights 5 --outbound-times 5,11 --return-times 12,23 --dry-run
+# 4. 하이브리드 항공권 매트릭스 저장(O(M+N)) & 교통비·수하물 반영 조회
+uv run stayfinder flight-matrix --city tokyo --origin ICN,GMP --start-date 2027-01-03 --end-date 2027-01-11 --min-nights 5 --outbound-times 5,11 --return-times 12,23 --verify-roundtrip-top-k 3 --include-naver --target-area shinjuku --checked-baggage --dry-run
 uv run stayfinder flight-query --min-nights 6 --max-total-krw 450000
+
+# 4-1. [local_personal · SerpApi 0회] 네이버 항공권 왕복 최저가 단독 조회
+uv run stayfinder naver-flights --city tokyo --origin ICN,GMP --outbound-date 2027-01-03 --return-date 2027-01-09 --outbound-times 5,11 --return-times 12,23
 
 # 5. 유료 API 호출 없이 5대 숙소 플랫폼 딥링크 생성
 uv run stayfinder deeplinks --city tokyo --checkin 2027-01-04 --nights 6 --adults 1
@@ -202,8 +207,9 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 ├── core/                                # 인터페이스 의존성 0% 도메인/어댑터 계층
 │   ├── cache/                           # sqlite_cache.py, airbnb_cache.py (정적 14일·가격 6시간)
 │   ├── models/                          # query, offer, result, airbnb_detail, flight (Pydantic v2)
+│   ├── pricing/                         # currency.py, fx_rate.py, tax_estimator.py, airport_transit.py, baggage.py
 │   ├── providers/                       # serpapi_hotels, serpapi_flights, rakuten, rakuten_global_browser,
-│   │                                    # airbnb_browser, ota_verifier, deeplinks
+│   │                                    # naver_flights_browser, airbnb_browser, ota_verifier, deeplinks
 │   ├── services/                        # search_service.py, trip_service.py, flight_matrix_service.py
 │   └── ...                              # calendar, classifiers, enrichers, pricing, browser, pipeline
 ├── interfaces/
@@ -221,6 +227,7 @@ uv run stayfinder rakuten-global --city tokyo --checkin 2027-01-03 --checkout 20
 - **전용 브라우저 프로필 격리**: `./.browser_profile/<provider>`는 로컬 PC에서 소유자 전용 권한(`0700`)으로 생성되며 저장소에 포함되지 않습니다.
 - **CAPTCHA / 본인인증 준법 가드**: 실행 중 CAPTCHA, Turnstile, 본인 인증 화면이 감지되면 절대 우회하지 않고 즉시 일시 정지합니다.
 - **모드 분리**: `public_api` 모드(기본값)에서는 로컬 브라우저 프로필에 접근하지 않으며, 다중 사용자 웹 어댑터([interfaces/web_api_stub.py](interfaces/web_api_stub.py))에서도 `public_api`가 강제됩니다.
+- **비제휴·면책 고지**: 본 프로젝트는 Google, Naver, Airbnb, Rakuten, Booking.com, Agoda, Hotels.com, Skyscanner, Trip.com, ZIPAIR와 제휴·승인 관계가 없는 비공식 개인용 도구입니다. `local_personal` 브라우저 모드 사용 시 각 플랫폼 이용약관(ToS) 준수 책임은 실행 사용자 본인에게 있으며, 대량 수집·데이터 재배포·상업적 이용을 금지합니다.
 
 ---
 
