@@ -572,7 +572,7 @@ async def get_filtered_deeplinks(
     nights: int = 4,
     adults: int = 1,
 ) -> dict[str, Any]:
-    """5개 숙소 플랫폼의 필터 적용 검색 딥링크 생성."""
+    """6개 숙소 플랫폼의 필터 적용 검색 딥링크 생성."""
     try:
         ci = date.fromisoformat(checkin)
     except ValueError as exc:

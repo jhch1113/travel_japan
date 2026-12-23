@@ -22,6 +22,7 @@ class PlatformId(StrEnum):
     AGODA = "agoda"
     HOTELS = "hotels"
     AIRBNB = "airbnb"
+    SUMYCA = "sumyca"
     GOOGLE_HOTELS = "google_hotels"
 
 

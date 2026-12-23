@@ -93,7 +93,10 @@ async def test_mcp_server_four_tools_and_registration() -> None:
     assert len(res_dates["recommended_windows"]) == 3
 
     res_links = await get_filtered_deeplinks(city="tokyo", checkin="2027-01-04", nights=4)
-    assert len(res_links["deeplinks"]) == 5
+    assert len(res_links["deeplinks"]) == 6
+    sumyca_links = [d for d in res_links["deeplinks"] if d["provider"] == "sumyca"]
+    assert len(sumyca_links) == 1
+    assert sumyca_links[0]["url"] == "https://stay.sumyca.com/"
 
     res_search = await search_stays(mock=True, max_results=5)
     assert res_search["recommended_count"] > 0

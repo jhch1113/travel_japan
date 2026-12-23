@@ -32,7 +32,7 @@ It officially supports both **Claude Code** and **Antigravity (AGY)** via standa
 - **Combined trip window comparison (`compare_trip_windows`)**: Ranks every N-night sliding window in a date range by **[round-trip flight + N-night stay + airport round-trip transit = `true_total_krw`]**.
 - **Hybrid ticketing comparison (`O(M+N)`)**: Uses a split one-way matrix (`type=2`) as the base and optionally merges `Google Flights` round-trip (`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) and `Naver Flight` (`include_naver`, unconditional vs. card-discount split) fares into one unified ranking.
 - **Zero-API airport transit & checked-baggage normalization**: Adds round-trip transit fares/times (`express`/`budget`, open-jaw support, coordinate-based hub matching) across 7 major Japan airports (`NRT`/`HND`/`KIX`/`FUK`/`CTS`/`OKA`/`NGO`) plus 0kg vs. 15kg checked-baggage add-on estimates to compute `effective_total_krw`.
-- **Zero-API deeplinks**: Instantly builds filtered deeplinks for flight platforms (Google Flights, Naver Flight, Skyscanner, Trip.com, plus ZIPAIR direct for Tokyo `NRT`) and 5 stay platforms (Booking.com, Agoda, Hotels.com, Airbnb, Rakuten).
+- **Zero-API deeplinks**: Instantly builds filtered deeplinks for flight platforms (Google Flights, Naver Flight, Skyscanner, Trip.com, plus ZIPAIR direct for Tokyo `NRT`) and 6 stay platforms (Booking.com, Agoda, Hotels.com, Airbnb, Rakuten, Sumyca Stay).
 
 ### 2. Token & Quota Saving Cache Layers
 - **SQLite response cache (6h stays / 1h flights TTL)**: Deduplicates requests by SHA-256 parameter hash and estimates quota usage via `--dry-run` (paid MCP tools default to `dry_run=True`).
@@ -143,7 +143,7 @@ Add the server to your global MCP config (`~/.gemini/config/mcp_config.json`) an
 |---|---|---|
 | `search_stays` | SerpApi (cached, `dry_run`) | Search lowest-price stays by preset or filters (rating, budget, area, exclude dorms; supports `detail_top_n`) |
 | `recommend_cheapest_dates` | 0 calls (Rakuten optional) | Score sliding date windows using Japan holidays and optional Rakuten pricing |
-| `get_filtered_deeplinks` | 0 calls | Generate filtered search deeplinks across 5 stay platforms |
+| `get_filtered_deeplinks` | 0 calls | Generate filtered search deeplinks across 6 stay platforms (Booking, Agoda, Hotels, Airbnb, Rakuten, Sumyca Stay) |
 | `get_price_history` | 0 calls (local) | Query SQLite price history and price drops vs. previous snapshots |
 | `search_flights` | SerpApi (`dry_run=True` default) | Round-trip `Google Flights` lowest prices + 4 flight deeplinks (supports `outbound_times`/`return_times`) |
 | `build_flight_matrix` | SerpApi (`dry_run=True` default) | Hybrid matrix combining split one-way legs (`type=2`) with optional Google round-trip (`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) & Naver (`include_naver`) verification |

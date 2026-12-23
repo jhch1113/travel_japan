@@ -32,7 +32,7 @@
 - **항공권 + 숙소 합산 비교 (`compare_trip_windows`)**: 날짜 범위 내 모든 N박 슬라이딩 구간의 **[왕복 항공권 + N박 숙소 + 공항 왕복 교통비 = 실결제 총액(`true_total_krw`)]**을 한 표에 비교·정렬합니다.
 - **하이브리드 발권유형 비교 (`O(M+N)`)**: 출발편·귀국편 편도 분리(`type=2`) 매트릭스를 기준으로, 선택적 `Google Flights` 왕복(`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`) 및 `네이버 항공권`(`include_naver`, 일반 vs 카드할인 분리) 결과를 통합 정렬합니다.
 - **공항↔숙소 교통비·위탁수하물 정규화 (`API 0회`)**: `NRT`/`HND` 등 일본 7개 주요 공항 × 도심 권역별 왕복 교통비(`express`/`budget`, 오픈조 지원, 좌표 기반 허브 자동 매칭)와 위탁수하물 0kg/15kg 추가 비용을 반영해 `effective_total_krw`로 역전 여부를 판별합니다.
-- **무료 딥링크 생성**: API 호출 0회로 항공권 플랫폼(Google Flights·네이버 항공권·스카이스캐너·트립닷컴 + 도쿄 `NRT` 검색 시 ZIPAIR 공홈)과 5대 숙소 플랫폼(부킹닷컴·아고다·호텔스닷컴·에어비앤비·라쿠텐) 필터 딥링크를 즉시 생성합니다.
+- **무료 딥링크 생성**: API 호출 0회로 항공권 플랫폼(Google Flights·네이버 항공권·스카이스캐너·트립닷컴 + 도쿄 `NRT` 검색 시 ZIPAIR 공홈)과 6대 숙소 플랫폼(부킹닷컴·아고다·호텔스닷컴·에어비앤비·라쿠텐·Sumyca Stay) 필터 딥링크를 즉시 생성합니다.
 
 ### 2. 토큰·쿼터 절감 캐시 계층
 - **SQLite 응답 캐시 (숙소 6시간 · 항공권 1시간 TTL 분리)**: 요청 파라미터 SHA-256 해시 기반으로 중복 API 호출을 차단하고, `--dry-run` 예상 쿼터 계산기로 무료 쿼터를 보호합니다. (유료 조회 MCP 도구는 `dry_run=True` 기본값)
@@ -143,7 +143,7 @@ uv run pytest -q
 |---|---|---|
 | `search_stays` | SerpApi (캐시·`dry_run`) | 프리셋 또는 필터(평점·예산·권역·도미토리 제외)로 최저가 숙소 검색 (`detail_top_n` 지원) |
 | `recommend_cheapest_dates` | 0회 (라쿠텐 선택) | 일본 공휴일 달력 + 라쿠텐 시세(설정 시) 기반 슬라이딩 윈도우 최저가 날짜 추천 |
-| `get_filtered_deeplinks` | 0회 | 5대 숙소 플랫폼 조건 필터 반영 검색 딥링크 생성 |
+| `get_filtered_deeplinks` | 0회 | 6대 숙소 플랫폼(부킹·아고다·호텔스·에어비앤비·라쿠텐·Sumyca Stay) 조건 필터 검색 딥링크 생성 |
 | `get_price_history` | 0회 (로컬) | SQLite 누적 가격 히스토리 및 직전 조회 대비 가격 하락 내역 조회 |
 | `search_flights` | SerpApi (`dry_run=True` 기본) | `Google Flights` 날짜 구간별 왕복 최저가 + 4대 항공권 딥링크 (`outbound_times`/`return_times` 지원) |
 | `build_flight_matrix` | SerpApi (`dry_run=True` 기본) | 출발·귀국 편도(`type=2`) + 선택적 왕복(`deep_search`, `verify_roundtrip_top_k`, `verify_all_roundtrip`)·네이버(`include_naver`) 하이브리드 매트릭스 저장 및 가격 변동(diff) 계산 |

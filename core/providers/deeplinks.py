@@ -1,4 +1,4 @@
-"""Filtered search deeplink generator for all 5 platforms (works in both public_api & local_personal modes)."""
+"""Filtered search deeplink generator for all 6 platforms (works in both public_api & local_personal modes)."""
 
 from __future__ import annotations
 
@@ -125,6 +125,13 @@ def build_platform_deeplink(
         url = f"https://jp.hotels.com/Hotel-Search?{urlencode(params_dict)}"
         summary = f"성인 {adults}명 1실 + 총액 최저가순 정렬(JPY)"
 
+    elif provider == PlatformId.SUMYCA:
+        url = "https://stay.sumyca.com/"
+        summary = (
+            f"Sumyca Stay 직판 맨션·단기숙소 "
+            f"(브라우저에서 {city_en} · {ci}~{co} · 성인 {adults}명 직접 입력; 청소비·최소박수 확인)"
+        )
+
     else:  # PlatformId.RAKUTEN
         url = build_rakuten_global_search_url(
             city_key,
@@ -151,7 +158,7 @@ def build_all_platform_deeplinks(
     query: SearchQuery,
     stays: list[DateStay],
 ) -> list[PlatformDeeplink]:
-    """Generate filtered search URLs across all 5 target platforms for the given stay intervals."""
+    """Generate filtered search URLs across all 6 target platforms for the given stay intervals."""
     links: list[PlatformDeeplink] = []
     for stay in stays:
         for provider in (
@@ -160,6 +167,7 @@ def build_all_platform_deeplinks(
             PlatformId.AGODA,
             PlatformId.HOTELS,
             PlatformId.AIRBNB,
+            PlatformId.SUMYCA,
         ):
             links.append(build_platform_deeplink(provider, query, stay))
     return links
